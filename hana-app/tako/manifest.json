@@ -1,0 +1,24 @@
+{
+  "manifestVersion": 2,
+  "id": "tako",
+  "name": "Tako",
+  "version": "0.1.0",
+  "description": "Tako 的手：给 HanaAgent 会话用来看窗口、填字（只填不发）、操作窗口、在应用里运行脚本、标出文字、看文档页图。",
+  "entry": "index.js",
+  "icon": "assets/icon.svg",
+  "minAppVersion": "1.6.84-beta",
+  "capabilities": [
+    "app/tools.expose-to-model"
+  ],
+  "network": {
+    "allowedHosts": [
+      "127.0.0.1"
+    ],
+    "allowLocalhost": true,
+    "methods": [
+      "POST"
+    ],
+    "defaultTimeoutMs": 60000,
+    "maxResponseBytes": 33554432
+  }
+}

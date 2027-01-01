@@ -477,6 +477,62 @@ class HanaServerTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(smaller)[:2], b"\xff\xd8")  # a JPEG now
 
 
+    # ---- batch 3: Tako's hands as app tools through the adapter -------------
+
+    def test_tool_endpoint_answers_a_hand_and_requires_the_token(self):
+        NATIVE_HANDLERS["windows"] = lambda cmd: {"ok": True, "windows": [
+            {"id": 7, "app": "Safari", "title": "Example", "stuck": True}]}
+        res = post("/tool", {"name": "list_windows", "args": {}})
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res["text"], "7｜Safari｜Example｜Tako 粘在这里")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request("http://127.0.0.1:%d/tool" % PORT, data=b"{}",
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            opener.open(req, timeout=5)
+            self.fail("没有令牌也能调工具")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 403)
+
+    def test_tool_window_defaults_to_the_conversations_window(self):
+        key = "window:com.apple.Safari:99"
+        with hana_server._LOCK:
+            hana_server._SESSIONS["sessions"][key] = {"sessionId": "sess_probe", "sessionPath": "/uniq/one.jsonl",
+                                                      "created": "", "lastUsed": ""}
+        try:
+            NATIVE_HANDLERS["look"] = lambda cmd: {"ok": True, "id": cmd.get("window"), "app": "Safari",
+                                                   "title": "Example", "text": "页面上的字", "image": "QUJD"}
+            res = post("/tool", {"name": "look_at_window", "args": {}, "sessionPath": "/uniq/one.jsonl"})
+            self.assertTrue(res.get("ok"), res)
+            self.assertIn("页面上的字", res["text"])
+            self.assertEqual(res["images"], [{"mimeType": "image/jpeg", "data": "QUJD"}])
+            self.assertEqual(NATIVE_LOG[-1].get("window"), "99")
+            post("/tool", {"name": "look_at_window", "args": {"window": "3"}, "sessionPath": "/uniq/one.jsonl"})
+            self.assertEqual(NATIVE_LOG[-1].get("window"), "3")
+        finally:
+            with hana_server._LOCK:
+                hana_server._SESSIONS["sessions"].pop(key, None)
+
+    def test_tool_api_file_is_written_for_the_app(self):
+        with tempfile.TemporaryDirectory(prefix="tako-appdata-") as tmp:
+            old = hana_server.APP_API_FILE
+            hana_server.APP_API_FILE = pathlib.Path(tmp) / "app-data" / "tako" / "api.json"
+            try:
+                hana_server._write_api(12345)
+                written = json.loads(hana_server.APP_API_FILE.read_text("utf-8"))
+                self.assertEqual(written.get("port"), 12345)
+                self.assertEqual(written.get("token"), hana_server._TOKEN)
+                self.assertEqual(oct(hana_server.APP_API_FILE.stat().st_mode & 0o777), "0o600")
+                bridge = json.loads((hana_server.BRIDGE / "api.json").read_text("utf-8"))
+                self.assertEqual(bridge.get("port"), 12345)
+            finally:
+                hana_server.APP_API_FILE = old
+                try:
+                    (hana_server.BRIDGE / "api.json").unlink()
+                except OSError:
+                    pass
+
+
 def big_png(width=800, height=800):
     """A picture with far more detail than a screenshot: bigger than the 400 KB a picture may be sent as."""
     jitter = os.urandom(width * 3)

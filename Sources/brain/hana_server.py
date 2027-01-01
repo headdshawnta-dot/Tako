@@ -17,6 +17,7 @@ from stdout that starts with http://127.0.0.1: and then talks to it:
   POST /ask             {"text": ...}   what the owner said (panel page or the speaking key)
   POST /panel-say       {"text", "key", "files", "points"}
   POST /stop            {"key"}
+  POST /tool            {"name", "args", "sessionPath"}   a Tako hand as a HanaAgent app tool (hana_tools.py)
 
 Every place keeps its own HanaAgent session, the mapping lives in <bridge>/sessions.json,
 and a new session is made on HanaAgent (POST /api/sessions/new) the first time a place
@@ -30,6 +31,8 @@ The bridge lives under Tako's own home:
 
   ~/Library/Application Support/Tako/hana-bridge/
       token       this run's token (0600, rewritten on every start)
+      api.json    {port, token} this run's HTTP endpoint (0600), mirrored into
+                  ~/.hanako-cn/app-data/tako/api.json where the App `tako` reads it
       sessions.json   place key -> HanaAgent session
       requests/   adapter -> native   {"id": "...", "command": "look", ...}
       inflight/   picked up, waiting for the result
@@ -53,6 +56,7 @@ from pathlib import Path
 
 import hana_chat
 import hana_files
+import hana_tools
 import hanako_link
 
 BASE = Path(os.environ.get("TAKO_HOME") or (Path.home() / "Library/Application Support/Tako"))
@@ -64,6 +68,7 @@ PANEL_DIR = BRIDGE / "panel"
 STATE_FILE = BRIDGE / "state.json"
 SESSIONS_FILE = BRIDGE / "sessions.json"
 TOKEN_FILE = BRIDGE / "token"
+APP_API_FILE = Path(os.environ.get("HANA_HOME") or (Path.home() / ".hanako-cn")) / "app-data" / "tako" / "api.json"
 
 for d in (REQ_DIR, INFLIGHT_DIR, RESULT_DIR, PANEL_DIR):
     d.mkdir(parents=True, exist_ok=True)
@@ -136,6 +141,33 @@ def _save_sessions() -> None:
         _atomic_write(SESSIONS_FILE, _SESSIONS)
     except Exception:
         pass
+
+
+def _write_api(port: int) -> None:
+    """Where this run listens, for the App `tako` to call back (the port changes every start)."""
+    data = {"port": int(port), "token": _TOKEN, "pid": os.getpid(), "started": _now()}
+    for path in (BRIDGE / "api.json", APP_API_FILE):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, data)
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+
+
+def _window_for_session(session_path: str) -> str:
+    """The window id of the place this HanaAgent session belongs to, when it has one."""
+    if not isinstance(session_path, str) or not session_path:
+        return ""
+    ids = set()
+    with _LOCK:
+        for key, entry in _SESSIONS["sessions"].items():
+            if not isinstance(entry, dict) or entry.get("sessionPath") != session_path:
+                continue
+            parts = str(key).split(":")
+            if len(parts) >= 3 and parts[0] == "window" and parts[1] != "temp" and parts[2].isdigit():
+                ids.add(parts[2])
+    return next(iter(ids)) if len(ids) == 1 else ""
 
 
 def _place() -> dict:
@@ -948,6 +980,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "forbidden"}, 403)
             return
         body = self._body()
+        if path == "/tool":
+            name = str(body.get("name") or "")
+            args = body.get("args") if isinstance(body.get("args"), dict) else {}
+            hint = _window_for_session(body.get("sessionPath") or "")
+            self._json(hana_tools.run_tool(name, args, _native_call, window_hint=hint))
+            return
         if path == "/native/result":
             rid = body.get("id")
             if rid:
@@ -1083,6 +1121,7 @@ def main() -> int:
         pass
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
+    _write_api(port)
     print(f"http://127.0.0.1:{port}/?t={_TOKEN}", flush=True)
     try:
         server.serve_forever()
