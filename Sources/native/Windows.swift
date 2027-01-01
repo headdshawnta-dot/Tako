@@ -23,10 +23,16 @@ extension Controller {
         let ink = ids.firstIndex(of: enchant.panel.windowNumber), under = ids.firstIndex(of: below)
         let inkMoved = enchant.panel.isVisible && !(ink != nil && under != nil && ink! < under!)
         if inkMoved { enchant.panel.order(.above, relativeTo: below) }
-        let top = enchant.panel.isVisible ? enchant.panel.windowNumber : below
-        let g = ids.firstIndex(of: gooPanel.windowNumber), t = ids.firstIndex(of: top)
-        // The ink just moved: the order read before that says nothing about the goo any more.
-        if inkMoved || !(g != nil && t != nil && g! < t!) { gooPanel.order(.above, relativeTo: top) }
+        // Hanako patch: the body always stays on the floating level (see `updateOrder`), so it is kept in front of
+        // ordinary windows without being parked just above its window. The ink panel still follows the window.
+        if gooPanel.level != .floating { gooPanel.level = .floating }
+        if !gooPanel.isVisible || !liesAboveAny() { gooPanel.orderFront(nil) }
+    }
+
+    /// Whether the body's window is near the front of the on-screen order (at or above every ordinary window).
+    private func liesAboveAny() -> Bool {
+        guard let above = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, CGWindowID(gooPanel.windowNumber)) as? [[String: Any]] else { return false }
+        return !above.contains { ($0[kCGWindowLayer as String] as? Int) == 0 }
     }
 
     /// Only the windows above its own, which is cheap enough to ask every frame while a click or an app switch may be reordering them.

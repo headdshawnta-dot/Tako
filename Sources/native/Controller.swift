@@ -670,19 +670,17 @@ final class Controller: NSObject, NSApplicationDelegate {
     /// on the screen floor over the front app's window, where it goes just under that window (HandHit.tucksUnderFrontWindow).
     func updateOrder() {
         if attention.hidden { return }
-        let free = goo.mode == .free || goo.mode == .grabbed || goo.handHome != nil
-        let under = free ? floorWindowUnderBody() : nil
-        let level: NSWindow.Level = free && under == nil ? .floating : .normal
-        let behavior: NSWindow.CollectionBehavior = free ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.fullScreenAuxiliary]
+        // Hanako patch: the body is a pet on the glass in every mode. It stays at the floating level and in every
+        // Space (full-screen apps included), instead of sitting at the window's own level or tucking under the front window.
+        let level: NSWindow.Level = .floating
+        let behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         if gooPanel.collectionBehavior != behavior { gooPanel.collectionBehavior = behavior }
         if gooPanel.level != level {
             gooPanel.level = level
-            if free && under == nil { gooPanel.orderFront(nil) }
+            gooPanel.orderFront(nil)
         }
-        // Something else may have brought the body forward since (waking from quiet, a job): put it back under on the next look.
-        if let under, under != tuckedUnder || (floorWindowLooked && liesAbove(under)) { gooPanel.order(.below, relativeTo: under) }
         floorWindowLooked = false
-        tuckedUnder = under
+        tuckedUnder = nil
     }
 
     /// Whether the body's window is in front of the given one.
