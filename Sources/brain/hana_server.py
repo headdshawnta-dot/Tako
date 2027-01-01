@@ -612,7 +612,7 @@ PANEL_HTML = r"""<!doctype html>
     if (S.trusted === false) {
       box.hidden = false;
       const line = document.createElement('span');
-      line.textContent = '右⌥ 说话和 ⌃ 圈选要辅助功能权限：在 系统设置 › 隐私与安全性 › 辅助功能 里打开 Tako。';
+      line.textContent = '右⌥ 说话和 ⌃ 圈选要「系统与App 保护覆盖」权限（旧系统叫辅助功能）：系统设置 › 隐私与安全性 › 系统与App保护覆盖，点 + 选 Tako，再点「允许系统与App保护覆盖」。';
       const btn = document.createElement('button');
       btn.style.padding = '3px 10px'; btn.textContent = '打开设置';
       btn.onclick = () => talk({settings: 'accessibility'});
