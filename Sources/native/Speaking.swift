@@ -216,9 +216,16 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                     self.refit()
                 }
                 if self.finishing && (result?.isFinal == true || error != nil) { self.complete() }
-                else if error != nil && self.session {
+                else if let failure = error as NSError?, self.session {
                     self.draft = self.transcript   // what was heard so far is kept for typing on
-                    self.fallback("本机听写出了点问题，打字跟我说吧。")
+                    // 201: Siri or Dictation is off; 102: the on-device assets are not installed yet.
+                    if failure.domain == "kLSRErrorDomain" && failure.code == 201 {
+                        self.fallback("听写还没打开：系统设置 › 键盘 › 听写 打开它，再按右 ⌥ 跟我说。")
+                    } else if failure.domain == "kLSRErrorDomain" && failure.code == 102 {
+                        self.fallback("本机听写还没准备好：到系统设置 › 键盘 › 听写 里确认中文已下载，再按右 ⌥ 跟我说。")
+                    } else {
+                        self.fallback("本机听写出了点问题，打字跟我说吧。")
+                    }
                 }
             }
         }
