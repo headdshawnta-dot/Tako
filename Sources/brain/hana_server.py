@@ -504,11 +504,15 @@ PANEL_HTML = r"""<!doctype html>
   button[disabled] { opacity: .4; cursor: default; }
   #stop { background: #b4432f; }
   .hint { font-size: 12px; color: #8b8275; }
+  .notice { font-size: 12px; color: #7a4a1f; background: #f3e4cc; border-radius: 8px; padding: 6px 10px; display: flex; align-items: center; gap: 8px; }
+  .notice[hidden] { display: none; }
+  @media (prefers-color-scheme: dark) { .notice { background: #3a2f1f; color: #ecd2a8; } }
 </style>
 </head>
 <body>
   <div id="card">
     <header><h1>Tako</h1><span class="pill" id="pill">等你说话</span><span class="where" id="where"></span></header>
+    <div class="notice" id="notice" hidden></div>
     <div id="log"></div>
     <div class="chips" id="chips"></div>
     <textarea id="say" placeholder="说句话…（右⌥ 说的话也到这里）"></textarea>
@@ -519,7 +523,7 @@ PANEL_HTML = r"""<!doctype html>
   </div>
 <script>
   var TOKEN = "__TOKEN__";
-  var S = { gen: -1, key: null, place: null, turn: null, history: [], sig: "", points: {}, files: [], origin: [0, 0] };
+  var S = { gen: -1, key: null, place: null, turn: null, history: [], sig: "", points: {}, files: [], origin: [0, 0], trusted: null, aside: null };
 
   function talk(msg) { try { window.webkit.messageHandlers.goo.postMessage(msg); } catch (e) {} }
   function tellRegion() {
@@ -535,7 +539,7 @@ PANEL_HTML = r"""<!doctype html>
 
   // -- things the native app calls ------------------------------------
   window.setWidth = function () {};
-  window.setCanMove = function () {};
+  window.setCanMove = function (on) { S.trusted = !!on; renderNotice(); };
   window.setCanRead = function () {};
   window.setOrigin = function (x, y) { S.origin = [x, y]; };
   window.setOpen = function (open) {
@@ -543,7 +547,10 @@ PANEL_HTML = r"""<!doctype html>
     talk({open: !!open});
   };
   window.openFresh = function () { S.gen = -1; };
-  window.sayFromKey = function (text, aside) { quickSay(String(text || '')); };
+  window.sayFromKey = function (text, aside) {
+    const t = String(text || '');
+    quickSay(t, aside ? t : null);
+  };
   window.folderChosen = function () {};
   window.setFilePermissionNeeded = function () {};
   window.setLearned = function () {};
@@ -597,6 +604,43 @@ PANEL_HTML = r"""<!doctype html>
   }
 
   function setHint(text) { document.getElementById('hint').textContent = text || ''; }
+
+  // without Accessibility the speaking key and ⌃ circling never reach Tako
+  function renderNotice() {
+    const box = document.getElementById('notice');
+    box.innerHTML = '';
+    if (S.trusted === false) {
+      box.hidden = false;
+      const line = document.createElement('span');
+      line.textContent = '右⌥ 说话和 ⌃ 圈选要辅助功能权限：在 系统设置 › 隐私与安全性 › 辅助功能 里打开 Tako。';
+      const btn = document.createElement('button');
+      btn.style.padding = '3px 10px'; btn.textContent = '打开设置';
+      btn.onclick = () => talk({settings: 'accessibility'});
+      box.appendChild(line); box.appendChild(btn);
+    } else { box.hidden = true; }
+  }
+
+  function asideStep(text) {
+    const a = S.aside;
+    if (!a || a.step === text) return;
+    a.step = text;
+    talk({aside: {step: text}});
+  }
+  // the answer in the speaking bubble while the panel stays closed (sayFromKey(text, true))
+  function handleAside() {
+    const a = S.aside, turn = S.turn;
+    if (!a) return;
+    if (!turn || !turn.userText || turn.userText.indexOf(a.said) < 0) return;
+    if (turn.state === 'failed') { S.aside = null; talk({aside: {open: true}}); return; }
+    if (turn.state === 'done') {
+      const answer = String(turn.reply || '').trim();
+      S.aside = null;
+      const text = answer || (turn.aborted ? '停下了。' : '好了。');
+      talk({aside: {answer: text, rich: false, said: a.said, at: Date.now()}});
+      return;
+    }
+    asideStep(turn.tool ? ('在用 ' + turn.tool) : '收到，在想…');
+  }
 
   // -- rendering the conversation -------------------------------------
   function render() {
@@ -669,6 +713,7 @@ PANEL_HTML = r"""<!doctype html>
         const busy = !!S.turn && ['starting', 'running', 'stopping'].indexOf(S.turn.state) >= 0;
         document.getElementById('stop').hidden = !busy;
         render();
+        handleAside();
         if (!busy && !reloadPending && S.turn && (S.turn.state === 'done' || S.turn.state === 'failed')) {
           reloadPending = true;
           loadHistory().then(() => { reloadPending = false; });
@@ -687,7 +732,7 @@ PANEL_HTML = r"""<!doctype html>
     el.value = '';
     await quickSay(text);
   }
-  async function quickSay(text) {
+  async function quickSay(text, asideText) {
     if (!text) return;
     const points = Object.values(S.points);
     const files = S.files.slice();
@@ -699,13 +744,14 @@ PANEL_HTML = r"""<!doctype html>
         renderChips();
         setHint('说出去了。');
         S.sig = ''; S.gen = -1;
+        if (asideText) S.aside = {said: asideText, step: '', answered: false};
       } else {
         setHint('没送到：' + ((r && r.error) || '再试一次'));
-        document.getElementById('say').value = text;
+        document.getElementById('say').value = asideText || text;
       }
     } catch (e) {
       setHint('没送到，再试一次。');
-      document.getElementById('say').value = text;
+      document.getElementById('say').value = asideText || text;
     }
   }
   document.getElementById('send').onclick = send;
@@ -762,9 +808,7 @@ class Handler(BaseHTTPRequestHandler):
         return bool(_TOKEN) and secrets.compare_digest(given, _TOKEN)
 
     def _place_key(self, body: dict) -> str:
-        k = body.get("key")
-        if isinstance(k, str) and k.strip():
-            return k.strip()
+        # the server decides where the owner is now: a key the page kept can be a moment stale
         return _place()["key"]
 
     # -- GET -------------------------------------------------------------
