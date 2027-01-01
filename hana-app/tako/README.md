@@ -1,6 +1,6 @@
 # Tako 的手（Hana v2 App「tako」）
 
-Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（看窗口、填字、操作窗口、跑应用脚本、标文字、看文档页图）做成模型可以调用的工具，任何 HanaAgent 会话都能用。
+Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（看窗口、填字、操作窗口、跑应用脚本、标文字、看文档页图、读聊天、打开微信对话、听课、到场提醒）做成模型可以调用的工具，任何 HanaAgent 会话都能用。
 
 - 应用 id：`tako`；装在 `<HANA_HOME>/apps/tako/`
 - 源码在仓库 `hana-app/tako/`，`sdk/` 是创建脚手架带的 App SDK 副本（安装后的 App 不能解析宿主 `node_modules`）
@@ -13,9 +13,14 @@ Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（�
 | `look_at_window` | `look` | 只读（免审） |
 | `look_at_file` | 适配器内 `hana_files.page_pictures` | 只读（免审） |
 | `point_at` | `point` | 只读（免审） |
-| `fill_input` | `resolve` → `fill` | 默认审 |
-| `operate_window` | `resolve` → `step`… → `endSteps` → `look` | 默认审；`needs` 时用 `sdk.userInteraction.ask` 问主人 |
+| `fill_input` | `resolve` → `fill`；微信先 `titles` 对标题、必要时 `openChat`；网页框走 `script` 里的 `webfill` 页内填 | 默认审 |
+| `operate_window` | `resolve` → `step`… → `endSteps` → `look`（浏览器点击后 `closeFileChooser`） | 默认审；`needs` 时用 `sdk.userInteraction.ask` 问主人 |
 | `run_in_app` | `script`（只允许脚本白名单里的应用，脚本底线沿用 `guards.unsafe_script`） | 默认审 |
+| `read_wechat` | 适配器里 `wechat_reader`（未配置时如实说读不到） | 只读（免审） |
+| `chat_messages` | `resolve` → `chatMessages`（只读钉钉窗口可见的消息） | 只读（免审） |
+| `open_chat` | `resolve` → `openChat`（微信按名字打开对话，要前台） | 默认审 |
+| `listen` | `listenStart` / `listenStop`；声音片经 `/listen/piece` 交本机 `listen_worker.py` 转写 | 默认审 |
+| `remind_at_arrival` | 适配器里 `hana_arrivals`（到场时用 `notify` 或对话提醒） | 默认审 |
 
 结果的图片以 `{type:"image", mimeType, data}` 内容块随文字一起返回（`look_at_window` 的截图、`operate_window` 做完后的截图、`look_at_file` 的页图）。
 
@@ -40,9 +45,7 @@ Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（�
 
 ## 本批没搬过来的（别当作有）
 
-- 微信指定对话的填写（`chat` 参数、对话确认、排队等待主人到窗口）。微信窗口的 `fill_input` 直接回「还没接上」。
-- Chrome 网页框的后台填法（`field`、webfill、上传文件）。
-- `read_wechat`、钉钉 `chatMessages` 作为工具；`openChat` 只用于填字前打开对话。
-- `listen`（`listenStart` / `listenStop` 及其笔记）。
-- 排队（`needsFront` 时先排着、主人到窗口自动放）和标完不在前台时的补标；现在都如实回执「还没做」。
-- 前台借用（`borrowFront`）、文件选择框关闭（`closeFileChooser`）。
+- 网页上传框（files 传进网页）这一批没接：填文字走 `field`，文件要主人自己选；点上传按钮弹出的系统文件选择框会被关掉（取消，不选任何东西）。
+- 群里/钉钉按名字打开对话：`open_chat` 只做微信。
+- 系统提醒事项接进了内存比对（提醒事项里提到某个聊天名，打开那段聊天时提醒一次）；日历只收进内存，没有拿它做提醒。
+- 听课的自动要点生成没搬：`listen` 的 note 由模型写；全文和笔记在 stop 时存文件。

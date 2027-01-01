@@ -54,8 +54,10 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import hana_arrivals
 import hana_chat
 import hana_files
+import hana_listen
 import hana_tools
 import hanako_link
 
@@ -121,6 +123,11 @@ _CONFIG = _load_config()
 _WECHAT = hana_chat.WeChatSource(_CONFIG.get("wechat_export"))
 # which chat a chat app shows (the native app posts reads to /current), and what was read from it last
 _CHAT = hana_chat.ChatFollow(on_change=_bump, wechat=_WECHAT)
+_LISTEN = hana_listen.Listening(BASE, _CONFIG)
+_ARRIVALS = hana_arrivals.Arrivals(BRIDGE / "arrivals.json", on_fire=lambda item, place: _arrival_fire(item, place))
+_SOURCES = {"access": "", "reminders": [], "events": [], "revision": 0, "fired": set()}
+_LAST_CHAT = {"key": None}   # the chat the owner was last confirmed to be at (arrival = a different one now)
+SYSTEM_PREFIX = "（Tako 系统"
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -168,6 +175,17 @@ def _window_for_session(session_path: str) -> str:
             if len(parts) >= 3 and parts[0] == "window" and parts[1] != "temp" and parts[2].isdigit():
                 ids.add(parts[2])
     return next(iter(ids)) if len(ids) == 1 else ""
+
+
+def _place_key_for_session(session_path: str) -> str:
+    """The place key of the HanaAgent session a tool call came from (when it belongs to one)."""
+    if not isinstance(session_path, str) or not session_path:
+        return ""
+    with _LOCK:
+        for key, entry in _SESSIONS["sessions"].items():
+            if isinstance(entry, dict) and entry.get("sessionPath") == session_path:
+                return str(key)
+    return ""
 
 
 def _place() -> dict:
@@ -320,8 +338,16 @@ def _attachments(ctx: dict | None, files: list) -> tuple[list, list[str]]:
 
 
 def _compose_prompt(text: str, ctx: dict | None, files: list, points: list, place: dict | None = None,
-                   chat: tuple[str, str | None] | None = None, file_notes: list[str] | None = None) -> str:
-    parts: list[str] = ["（Tako 传话：主人在 Tako 面板上说话，不是开着 HanaAgent 窗口。下面的东西来自 Tako 的看屏。）"]
+                   chat: tuple[str, str | None] | None = None, file_notes: list[str] | None = None,
+                   session_path: str = "") -> str:
+    parts: list[str] = [
+        "（Tako 传话：主人在 Tako 面板上说话，不是开着 HanaAgent 窗口。下面的东西来自 Tako 的看屏。）",
+        "（Tako 提示，不是主人说的：要定时提醒（如「X 分钟后提醒我 Y」）用 automation 工具建到点任务：scheduleType 用 at，schedule 填将来时刻的 ISO 时间，prompt 写要提醒的事（要弹通知就写用 notify）；要通知主人用 notify 工具（title、body）。要「下次打开某个聊天或窗口时提醒」用 remind_at_arrival 工具。）",
+    ]
+    waiting = hana_tools.DEFAULT_QUEUE.for_session(session_path) if session_path else []
+    if waiting:
+        parts.append("（系统提示，不是主人说的：还排着：%s，TA 切过去就自动放。下面这句话如果是不要了，调 fill_input 传 cancel:true（带 chat 只取消给那个人的）；给同一个地方再调 fill_input 会换掉排着的那条。）"
+                     % "；".join("把 %s 放进%s" % (i.get("what"), i.get("where")) for i in waiting))
     if place and place.get("chatApp"):
         if place.get("kind") == "chat":
             parts.append("贴在%s的聊天窗口上：%s" % (place.get("app") or "聊天应用", place.get("chatName") or ""))
@@ -440,12 +466,17 @@ def _stop(key: str | None) -> dict:
         return {"ok": True}
 
 
-def _run_turn(key: str, turn: dict, text: str, files: list, points: list, place: dict) -> None:
-    ctx = _collect_context(place)
-    # a chat's recent messages are read here, only because the owner just spoke there
-    chat_text, chat_note = _CHAT.chat_lines(place, native_call=_native_call)
-    images, file_notes = _attachments(ctx, files)
-    prompt = _compose_prompt(text, ctx, files, points, place=place, chat=(chat_text, chat_note), file_notes=file_notes)
+def _run_turn(key: str, turn: dict, text: str, files: list, points: list, place: dict, system: bool = False) -> None:
+    if system:
+        # A line Tako puts into the session on its own (a queued hand-over finished, the owner arrived): no look, no read
+        images, prompt = [], text
+    else:
+        ctx = _collect_context(place)
+        # a chat's recent messages are read here, only because the owner just spoke there
+        chat_text, chat_note = _CHAT.chat_lines(place, native_call=_native_call)
+        images, file_notes = _attachments(ctx, files)
+        prompt = _compose_prompt(text, ctx, files, points, place=place, chat=(chat_text, chat_note), file_notes=file_notes,
+                                 session_path=str(turn.get("sessionPath") or ""))
 
     handle = hanako_link.TurnHandle(turn["sessionId"], turn["sessionPath"])
     with _LOCK:
@@ -517,6 +548,168 @@ def _on_event(key: str, turn: dict, m: dict) -> None:
         _bump()
 
 
+# ---------------------------------------------------------------- lines Tako says on its own
+
+def _say_system(key: str, text: str) -> dict:
+    """A line Tako puts into a place's session by itself (a queued hand-over finished, the owner arrived): never the owner's words."""
+    text = (text or "").strip()
+    if not text or not key:
+        return {"ok": False, "error": "empty"}
+    try:
+        entry = _session_for(key)
+    except hanako_link.LinkError as exc:
+        return {"ok": False, "error": str(exc)}
+    with _LOCK:
+        cur = _TURNS.get(key)
+        if cur is not None and cur.get("state") in ("starting", "running", "stopping"):
+            handle = cur.get("handle")
+            if handle is not None and handle.ws is not None:
+                handle.interject(text, client_message_id="tako-%s" % secrets.token_hex(8))
+                return {"ok": True, "joined": True}
+            return {"ok": False, "error": "busy"}
+        turn = _new_turn(key, text, entry)
+        _TURNS[key] = turn
+        _bump()
+    threading.Thread(target=_run_turn, args=(key, turn, text, [], [], _place(), True), daemon=True).start()
+    return {"ok": True}
+
+
+def _tell_by_path(session_path: str, line: str) -> None:
+    """The queued hand-over finished: tell the session that asked for it (same place, never a new one)."""
+    key = _place_key_for_session(session_path)
+    if not key:
+        return
+    threading.Thread(target=_say_system, args=(key, line), daemon=True).start()
+
+
+def _tool_context(session_path: str) -> dict:
+    place = _place()
+    key = _place_key_for_session(session_path)
+    owner_text = ""
+    with _LOCK:
+        if key:
+            turn = _TURNS.get(key) or {}
+            owner_text = str(turn.get("userText") or "")
+    return {"sessionPath": session_path, "place": place, "placeKey": key or str(place.get("key") or ""),
+            "ownerText": owner_text, "wechat": _WECHAT, "listen": _LISTEN, "arrivals": _ARRIVALS,
+            "teller": _tell_by_path, "queue": hana_tools.DEFAULT_QUEUE}
+
+
+def _arrival_fire(item: dict, place: dict) -> None:
+    text = str(item.get("text") or "").strip()
+    key = str((place or {}).get("key") or "")
+    if not text or not key:
+        return
+    where = hana_arrivals.Arrivals._where(item)
+    if place and place.get("title") and not item.get("chat"):
+        where = "%s 的窗口《%s》" % (place.get("app") or item.get("app") or "那个应用", str(place.get("title"))[:60])
+    prompt = ("（Tako 系统：主人现在到了%s。有件事要现在提醒他：%s。用一两句话直接提醒他；要弹系统通知也可以用 notify。）"
+              % (where, text))
+    _say_system(key, prompt)
+
+
+def _check_reminders(chat: str, place: dict) -> None:
+    """System reminders kept in memory only: one that names this chat comes up when the chat opens."""
+    cn = hana_chat.normalized(chat)
+    if len(cn) < 2:
+        return
+    fired = []
+    with _LOCK:
+        for r in _SOURCES.get("reminders") or []:
+            if not r.get("id") or r["id"] in _SOURCES["fired"]:
+                continue
+            hay = hana_chat.normalized((r.get("title") or "") + " " + (r.get("notes") or ""))
+            if cn in hay:
+                _SOURCES["fired"].add(r["id"])
+                fired.append(dict(r))
+    for r in fired:
+        extra = ("（备注：%s）" % r["notes"][:200]) if r.get("notes") else ""
+        prompt = ("（Tako 系统：主人刚打开了「%s」这段聊天。他的提醒事项里有一条提到了这里：「%s」%s。可以现在用一句话提醒他；要弹系统通知也可以用 notify。）"
+                  % (chat, r.get("title") or "", extra))
+        _say_system(str(place.get("key") or ""), prompt)
+
+
+def _after_chat_confirmed() -> None:
+    """After /current settles which chat a chat app shows: arrivals and reminders for that chat, once per arrival."""
+    place = _place()
+    if place.get("kind") != "chat" or not place.get("chatApp"):
+        _LAST_CHAT["key"] = None
+        return
+    name = str(place.get("chat") or "")
+    if not name:
+        return
+    key = str(place.get("key") or name)
+    with _LOCK:
+        if _LAST_CHAT["key"] == key:
+            return
+        _LAST_CHAT["key"] = key
+    fired = _ARRIVALS.fire_chat(name, str(place.get("app") or ""))
+    _ARRIVALS.fire_all(fired, place)
+    _check_reminders(name, place)
+
+
+def _after_stuck() -> None:
+    with _LOCK:
+        stuck = dict(_STATE.get("stuck") or {})
+    if not stuck:
+        return
+    fired = _ARRIVALS.fire_window(str(stuck.get("app") or ""), str(stuck.get("title") or ""))
+    if fired:
+        _ARRIVALS.fire_all(fired, _place())
+
+
+def _sync_arrival_watching() -> None:
+    on = bool(_ARRIVALS.window_items())
+
+    def go():
+        try:
+            _native_call("arrivalWatching", {"on": on}, 5)
+        except Exception:
+            pass
+
+    threading.Thread(target=go, daemon=True).start()
+
+
+def _check_window_arrivals_front() -> None:
+    """Native said the front changed: is any watched app's window in front with the owner's hands at rest?"""
+    for item in _ARRIVALS.window_items():
+        spec = str(item.get("app") or item.get("title") or "")
+        if not spec:
+            continue
+        res = _native_call("resolve", {"window": spec}, 5)
+        if not isinstance(res, dict) or not res.get("ok"):
+            continue
+        wid = str(res.get("id") or "")
+        seen = _native_call("isBack", {"window": wid, "still": 1}, 5)
+        if not isinstance(seen, dict) or not seen.get("ok"):
+            continue
+        fired = _ARRIVALS.fire_window(str(res.get("app") or ""), str(res.get("title") or ""))
+        if fired:
+            key = "window:%s:%s" % (res.get("bundle") or res.get("app") or "", wid)
+            _ARRIVALS.fire_all(fired, {"key": key, "app": res.get("app") or "", "title": res.get("title") or "",
+                                       "window": wid, "kind": "window"})
+
+
+def _sources_update(body: dict) -> dict:
+    with _LOCK:
+        access = body.get("access")
+        if isinstance(access, str):
+            _SOURCES["access"] = access[:40]
+        if isinstance(body.get("reminders"), list):
+            _SOURCES["reminders"] = [
+                {"id": str(r.get("id") or "")[:120], "title": str(r.get("title") or "")[:200],
+                 "notes": str(r.get("notes") or "")[:500]}
+                for r in body["reminders"] if isinstance(r, dict)][:300]
+        if isinstance(body.get("events"), list):
+            _SOURCES["events"] = [
+                {"id": str(e.get("id") or "")[:120], "title": str(e.get("title") or "")[:200], "start": e.get("start"),
+                 "attendees": [str(a)[:80] for a in (e.get("attendees") or [])][:20]}
+                for e in body["events"] if isinstance(e, dict)][:200]
+        _SOURCES["revision"] += 1
+        revision = _SOURCES["revision"]
+    return {"ok": True, "items": [], "revision": revision, "wake": None}
+
+
 # ---------------------------------------------------------------- history
 
 _MOOD = re.compile(r"<mood>.*?</mood>", re.S)
@@ -542,6 +735,8 @@ def _history(key: str, limit: int = 30) -> dict:
         role = m.get("role")
         if role == "user":
             text = m.get("displayText") or m.get("content") or ""
+            if str(text).lstrip().startswith(SYSTEM_PREFIX):
+                continue  # a line Tako said on its own is not something the owner said
             # what Tako sent opens with the window it saw: the panel shows only the owner's own words
             if "（Tako 传话" in str(text):
                 mark = "主人说：\n"
@@ -770,7 +965,7 @@ PANEL_HTML = r"""<!doctype html>
     };
     for (const m of S.history) add(m.role === 'user' ? 'user' : 'assistant', m.text, false);
     if (turn) {
-      if (turn.userText) add('user', turn.userText, busy);
+      if (turn.userText && turn.userText.indexOf('（Tako 系统') !== 0) add('user', turn.userText, busy);
       if (turn.reply) add('assistant', turn.reply, busy);
       else if (busy) add('assistant', '…', true);
       if (turn.state === 'failed' && turn.error) add('note', '没送到：' + turn.error);
@@ -983,8 +1178,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/tool":
             name = str(body.get("name") or "")
             args = body.get("args") if isinstance(body.get("args"), dict) else {}
-            hint = _window_for_session(body.get("sessionPath") or "")
-            self._json(hana_tools.run_tool(name, args, _native_call, window_hint=hint))
+            sp = str(body.get("sessionPath") or "")
+            hint = _window_for_session(sp)
+            self._json(hana_tools.run_tool(name, args, _native_call, window_hint=hint, ctx=_tool_context(sp)))
+            if name == "remind_at_arrival":
+                _sync_arrival_watching()
             return
         if path == "/native/result":
             rid = body.get("id")
@@ -1018,6 +1216,10 @@ class Handler(BaseHTTPRequestHandler):
             answer = _CHAT.open_now()
             answer["ms"] = int((time.monotonic() - began) * 1000)
             self._json(answer)
+            if answer.get("looking"):
+                _LAST_CHAT["key"] = None
+            elif answer.get("chat"):
+                threading.Thread(target=_after_chat_confirmed, daemon=True).start()
             return
         if path == "/stuck":
             stuck = {k: body.get(k) for k in ("app", "bundle", "title", "id", "documentKey")}
@@ -1034,6 +1236,7 @@ class Handler(BaseHTTPRequestHandler):
                 _bump()
             _CHAT.attach(stuck)
             self._json({"ok": True})
+            threading.Thread(target=_after_stuck, daemon=True).start()
             return
         if path == "/watching":
             on = bool(body.get("on"))
@@ -1047,6 +1250,7 @@ class Handler(BaseHTTPRequestHandler):
                 _bump()
             if not on:
                 _CHAT.leave()
+            _LAST_CHAT["key"] = None
             self._json({"ok": True})
             return
         if path == "/desktop":
@@ -1057,6 +1261,7 @@ class Handler(BaseHTTPRequestHandler):
                 _save_state()
                 _bump()
             _CHAT.leave()
+            _LAST_CHAT["key"] = None
             self._json({"ok": True})
             return
         if path == "/ask":
@@ -1081,7 +1286,24 @@ class Handler(BaseHTTPRequestHandler):
             key = body.get("key") or None
             self._json(_stop(key))
             return
-        if path in ("/ladder/next", "/ladder/sources", "/listen/ended", "/conversation/open"):
+        if path == "/native/arrival":
+            self._json({"ok": True})
+            threading.Thread(target=_check_window_arrivals_front, daemon=True).start()
+            return
+        if path == "/listen/piece":
+            piece_path = str(body.get("path") or "")
+            if piece_path:
+                _LISTEN.piece(piece_path)
+            self._json({"ok": True})
+            return
+        if path == "/listen/ended":
+            _LISTEN.ended(str(body.get("why") or ""))
+            self._json({"ok": True})
+            return
+        if path == "/ladder/sources":
+            self._json(_sources_update(body))
+            return
+        if path in ("/ladder/next", "/conversation/open"):
             self._json({"ok": True})
             return
         # the rest of Tako's brain is not here: say no politely instead of 404 HTML
@@ -1123,6 +1345,8 @@ def main() -> int:
     port = server.server_address[1]
     _write_api(port)
     print(f"http://127.0.0.1:{port}/?t={_TOKEN}", flush=True)
+    if _ARRIVALS.window_items():
+        _sync_arrival_watching()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

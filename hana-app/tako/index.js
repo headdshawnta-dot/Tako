@@ -92,18 +92,21 @@ export default defineApp(async (sdk) => {
   await sdk.tools.register({
     name: "fill_input",
     description:
-      "Tako 的手：把写好的文字（或本机文件路径 files）填进窗口的输入框。只填不发：绝不按回车、不点发送按钮、不发送任何消息，主人自己核对后发。默认是 Tako 粘着的窗口。填完照实告诉主人，请他自己核对并发送。",
+      "Tako 的手：把文字填进窗口的输入框，不发送。files 是一起放进去的本机文件绝对路径。填到微信时用 chat 指定对话名，会先打开那段对话；粘在微信上且不填 chat 就是当前对话。网页里用 field 说填哪个框，在后台填，框里原有的字会被替换，空 text 就是清空。要前台才能放时会排好，主人切过去自动放；再调一次替换排着的，cancel:true 取消（带 chat 只取消给那个人的）。不断送：绝不按回车、不点发送按钮。填完照实告诉主人，请他自己核对并发送。",
     parameters: {
       type: "object",
       properties: {
         text: { type: "string" },
         files: { type: "array", items: { type: "string" } },
         window: WINDOW_ARG,
+        chat: { type: "string", description: "微信里要填给的对话名（先打开那段、确认是它再填）；不填就是现在开着的那段。" },
+        field: { type: "string", description: "网页里填哪个框：框的标签、占位文字或旁边的标题，如 Lyrics、Song Title。不填就是光标所在的框。" },
+        cancel: { type: "boolean", description: "取消排着的那份；带 chat 只取消给那个人的。" },
       },
       additionalProperties: false,
     },
-    timeoutMs: 60000,
-    execute: (raw) => run("fill_input", ["text", "files", "window"], raw, 40000),
+    timeoutMs: 120000,
+    execute: (raw) => run("fill_input", ["text", "files", "window", "chat", "field", "cancel"], raw, 110000),
   });
 
   await sdk.tools.register({
@@ -222,5 +225,81 @@ export default defineApp(async (sdk) => {
     sessionPermission: { readOnly: true },
     timeoutMs: 180000,
     execute: (raw) => run("look_at_file", ["path", "first"], raw, 150000),
+  });
+
+  await sdk.tools.register({
+    name: "read_wechat",
+    description: "Tako 的手：读主人某段微信对话最近的消息（chat 是对话名，limit 默认 30，最多 200）。要某段微信的来龙去脉或别人发来的文件时先读它，不要去滚微信窗口。文件消息后面写着本机路径，直接读那个文件。",
+    parameters: {
+      type: "object",
+      properties: { chat: { type: "string" }, limit: { type: "integer" } },
+      required: ["chat"],
+      additionalProperties: false,
+    },
+    sessionPermission: { readOnly: true },
+    timeoutMs: 45000,
+    execute: (raw) => run("read_wechat", ["chat", "limit"], raw, 30000),
+  });
+
+  await sdk.tools.register({
+    name: "chat_messages",
+    description: "Tako 的手：读钉钉窗口里现在开着的那段聊天能看到的步骤消息（谁说的、时间、文字）。只从钉钉窗口读，不截图。chat 给对话名时会先核对现在开着的是不是它。",
+    parameters: {
+      type: "object",
+      properties: { chat: { type: "string" }, window: WINDOW_ARG },
+      additionalProperties: false,
+    },
+    sessionPermission: { readOnly: true },
+    timeoutMs: 30000,
+    execute: (raw) => run("chat_messages", ["chat", "window"], raw, 15000),
+  });
+
+  await sdk.tools.register({
+    name: "open_chat",
+    description: "Tako 的手：在微信里按名字打开一段对话（用真鼠标点，微信在前台且主人手停下时才做）。主人要看某段对话时用；换对话后说清打开了哪段。",
+    parameters: {
+      type: "object",
+      properties: { name: { type: "string" }, window: WINDOW_ARG },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    timeoutMs: 45000,
+    execute: (raw) => run("open_chat", ["name", "window"], raw, 30000),
+  });
+
+  await sdk.tools.register({
+    name: "listen",
+    description: "Tako 的手：陪主人听课。start 开始听（只听窗口所在应用的声音，本机转文字）；note 把 text 记进笔记；read 读到目前为止的全文和笔记；stop 结束，把笔记和全文存成文件并返回路径。",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["start", "note", "read", "stop"] },
+        text: { type: "string" },
+        window: WINDOW_ARG,
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    timeoutMs: 180000,
+    execute: (raw) => run("listen", ["action", "text", "window"], raw, 170000),
+  });
+
+  await sdk.tools.register({
+    name: "remind_at_arrival",
+    description: "Tako 的等人提醒：主人说到某个聊天（chat）或某个应用的窗口（app/title）时要做的事记下来，等主人真到了那里就提醒他（只提醒一次）。action 默认 add，也给 list（看排着的）和 cancel（id 用 list 里的值）。",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["add", "list", "cancel"] },
+        chat: { type: "string", description: "微信或钉钉里的一段对话名。" },
+        app: { type: "string", description: "应用名，如 微信、钉钉、Safari、Finder。" },
+        title: { type: "string", description: "窗口标题里的一段字。" },
+        text: { type: "string", description: "到了那里要跟主人说的话。" },
+        id: { type: "string", description: "cancel 时要取消的那条 id。" },
+      },
+      additionalProperties: false,
+    },
+    timeoutMs: 20000,
+    execute: (raw) => run("remind_at_arrival", ["action", "chat", "app", "title", "text", "id"], raw, 10000),
   });
 });

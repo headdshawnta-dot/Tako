@@ -16,7 +16,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import hana_chat
 import hana_files
+import hana_fills
+
+DEFAULT_QUEUE = hana_fills.DEFAULT_QUEUE
 
 MAX_STEPS = 40
 BATCH_SECONDS = 60.0    # one operate_window call stops asking for more steps past this
@@ -68,7 +72,7 @@ def _resolve(native_call, window):
 
 # ---------------------------------------------------------------- the tools
 
-def list_windows(args, native_call, hint=""):
+def list_windows(args, native_call, hint="", ctx=None):
     res = native_call("windows", {}, 15)
     if not isinstance(res, dict):
         return _result(False, "Tako 没回应（它可能没在运行）。")
@@ -85,7 +89,7 @@ def list_windows(args, native_call, hint=""):
     return _result(True, "\n".join(lines) or "没有打开的窗口")
 
 
-def look_at_window(args, native_call, hint=""):
+def look_at_window(args, native_call, hint="", ctx=None):
     window = _window_arg(args, hint)
     res = native_call("look", _window_cmd(window), 30)
     if not isinstance(res, dict):
@@ -113,37 +117,11 @@ def look_at_window(args, native_call, hint=""):
     return _result(True, "\n".join(lines), images=_image(res.get("image")))
 
 
-def fill_input(args, native_call, hint=""):
-    if args.get("chat"):
-        return _result(False, "填到指定微信对话这一步还没接上（对话确认和排队没搬过来），这次没有填。")
-    text = args.get("text") if isinstance(args.get("text"), str) else ""
-    files = [str(f) for f in (args.get("files") or []) if isinstance(f, str) and f.strip()][:20]
-    if not text.strip() and not files:
-        return _result(False, "要填的文字和文件都是空的，没有填。")
-    window = _window_arg(args, hint)
-    target, err = _resolve(native_call, window)
-    if target is None:
-        return _result(False, err + "，没有填。")
-    if "com.tencent.xinwechat" in str(target.get("bundle") or "").lower() or str(target.get("app") or "") == "微信":
-        return _result(False, "微信的填字要先把对话确认下来（这一步还没接上），这次没有填。可以先用 look_at_window 看窗口，或让主人自己填。")
-    wid = str(target.get("id") or window)
-    res = native_call("fill", {"window": wid, "text": text, "files": files}, 40)
-    if not isinstance(res, dict):
-        return _result(False, "Tako 没回应（它可能没在运行）。")
-    if res.get("ok"):
-        return _result(True, str(res.get("message") or "已填入，没有发送，等主人自己发。"))
-    problem = str(res.get("error") or "没填进去")
-    if res.get("needsFront"):
-        return _result(False, "还没做：" + problem + "。这个窗口要主人切过来（手停下）时才放得进去；"
-                              "先换条路，换不了就把其余做完，最后说清差这一步。", needsFront=True)
-    if res.get("refused"):
-        problem += "（这是底线，不要换办法绕过）"
-    if res.get("attempted") or res.get("unverified"):
-        problem += "。已停，不要重复粘贴"
-    return _result(False, problem)
+def fill_input(args, native_call, hint="", ctx=None):
+    return hana_fills.fill_input(args, native_call, hint or "", ctx or {})
 
 
-def operate_window(args, native_call, hint=""):
+def operate_window(args, native_call, hint="", ctx=None):
     raw_steps = args.get("steps")
     steps = [s for s in (raw_steps or []) if isinstance(s, dict)][:MAX_STEPS] if isinstance(raw_steps, list) else []
     if not steps:
@@ -152,6 +130,10 @@ def operate_window(args, native_call, hint=""):
     target, err = _resolve(native_call, window)
     if target is None:
         return _result(False, err + "，没有操作。")
+    bundle = str(target.get("bundle") or "")
+    session = str((ctx or {}).get("sessionPath") or "")
+    if bundle == hana_chat.WECHAT and hana_fills.DEFAULT_QUEUE.for_session(session):
+        return _result(False, "微信还有填写在排队，已保留。不要再点输入框或粘贴，需要取消用 fill_input 的 cancel。")
     wid = str(target.get("id") or window)
     confirmed = args.get("confirmed") is True
     began = time.monotonic()
@@ -179,6 +161,13 @@ def operate_window(args, native_call, hint=""):
             break
         done.append(str(res.get("did") or "完成"))
     native_call("endSteps", {}, 5)
+    # A click or double click in a browser can open the system's file chooser, which
+    # nothing behind the owner's back can work: close it with its own Cancel, nothing chosen.
+    if bundle in hana_fills.webfill.BROWSERS and any(str(s.get("action")) in ("click", "double_click") for s in steps):
+        closed = native_call("closeFileChooser", _window_cmd(wid), 5)
+        if isinstance(closed, dict) and closed.get("closed"):
+            done.append("这一下打开了系统的文件选择框，后台选不了文件，已经点“取消”关掉了，什么都没选。"
+                        "要传文字进网页框用 fill_input 的 text 和 field（上传框这一批没接，文件请主人自己选）。")
     report = "\n".join(done)
     if needs is not None:
         return _result(False, report, needs=needs, remaining=remaining, done=done)
@@ -191,7 +180,7 @@ def operate_window(args, native_call, hint=""):
     return _result(not fell_short, text, images=images)
 
 
-def run_in_app(args, native_call, hint=""):
+def run_in_app(args, native_call, hint="", ctx=None):
     from guards import LOCAL_NAMES, SCRIPTABLE, unsafe_script  # the same list and script floor the original brain used
 
     script = args.get("script") if isinstance(args.get("script"), str) else ""
@@ -228,7 +217,7 @@ def run_in_app(args, native_call, hint=""):
     return _result(bool(res.get("ok")), str(res.get("output") or res.get("error") or "完成"))
 
 
-def point_at(args, native_call, hint=""):
+def point_at(args, native_call, hint="", ctx=None):
     text = str(args.get("text") or "")
     if not text.strip():
         return _result(False, "没说要标哪段文字。")
@@ -242,7 +231,7 @@ def point_at(args, native_call, hint=""):
     return _result(True, "位置找到了，但这个窗口现在不在最前面，圈可能看不见。回答里也用文字说清在哪。")
 
 
-def look_at_file(args, native_call, hint=""):
+def look_at_file(args, native_call, hint="", ctx=None):
     path = str(args.get("path") or "").strip()
     if not path:
         return _result(False, "没说要你看哪个文件。")
@@ -264,6 +253,114 @@ def look_at_file(args, native_call, hint=""):
     return _result(True, said, images=[{"mimeType": "image/jpeg", "data": page} for page in pages])
 
 
+def read_wechat(args, native_call, hint="", ctx=None):
+    """WeChat: what a chat has said lately, from the owner's own message store when it is set up."""
+    src = (ctx or {}).get("wechat")
+    chat = str(args.get("chat") or "").strip()
+    if not chat:
+        return _result(False, "没说要读哪段微信对话（chat）。")
+    if src is None or not getattr(src, "available", False):
+        why = getattr(src, "why", "") or "微信读取没配置"
+        return _result(False, "读不到微信的消息：%s。可以先用 look_at_window 看微信窗口，或请主人把那段消息告诉你。" % why)
+    try:
+        limit = int(args.get("limit") or 30)
+    except (TypeError, ValueError):
+        limit = 30
+    limit = max(1, min(limit, 200))
+    try:
+        import wechat_reader as reader
+        with_hits = reader.find_chats(chat)
+    except Exception as exc:
+        return _result(False, "暂时读不到微信的消息（%s）。" % type(exc).__name__)
+    if not with_hits:
+        return _result(False, "没找到叫“%s”的对话" % chat)
+    listed = getattr(src, "sessions", {}) or {}
+    ordered = sorted(with_hits[:8], key=lambda c: listed.get(c.get("username"), 0), reverse=True)
+    picked, rows = None, None
+    for cand in ordered:
+        try:
+            rows = src.read(cand.get("username"), 0, limit)
+        except Exception:
+            rows = None
+        if rows is not None:
+            picked = cand
+            break
+    if picked is None:
+        return _result(False, "“%s”不在当前可读的消息库里" % chat)
+    if not rows:
+        return _result(True, "对话：%s\n\n这段对话没有可读的消息" % picked.get("name"))
+    return _result(True, "对话：%s\n\n%s" % (picked.get("name"), hana_chat.render_rows(rows)))
+
+
+def chat_messages(args, native_call, hint="", ctx=None):
+    """DingTalk: the messages its open chat window shows through Accessibility (never a screenshot)."""
+    window = _window_arg(args, hint)
+    target, err = _resolve(native_call, window)
+    if target is None:
+        return _result(False, err + "，没有读。")
+    if str(target.get("bundle") or "") != hana_chat.DINGTALK:
+        return _result(False, "钉钉的消息只从钉钉窗口里读；%s 不是钉钉窗口。" % (target.get("app") or "这个窗口"))
+    res = native_call("chatMessages", {"window": str(target.get("id") or window)}, 8)
+    if not isinstance(res, dict) or not res.get("ok"):
+        return _result(False, "钉钉窗口没读出消息")
+    current = str(res.get("chat") or "")
+    want = str(args.get("chat") or "").strip()
+    if want and hana_chat.normalized(want) != hana_chat.normalized(current):
+        return _result(False, "钉钉现在开的是「%s」，不是「%s」。要让主人先切到那段。" % (current, want))
+    lines = []
+    for row in res.get("rows") or []:
+        if isinstance(row, dict) and str(row.get("text") or "").strip():
+            who = "我" if row.get("me") else str(row.get("who") or current)
+            lines.append("[%s] %s: %s" % (row.get("time") or "", who, str(row.get("text"))[:2000]))
+    latest = res.get("latest") if isinstance(res.get("latest"), dict) else {}
+    if not lines and str(latest.get("text") or "").strip():
+        lines.append("[%s] %s" % (latest.get("time") or "", str(latest.get("text"))[:2000]))
+    head = "对话：%s" % (current or "钉钉")
+    if res.get("about"):
+        head += "（%s）" % str(res["about"])[:40]
+    body = "\n".join(lines) if lines else "这个窗口里读不到文字消息（可能是一张卡片或图片）。"
+    return _result(True, head + "\n\n" + body)
+
+
+def open_chat(args, native_call, hint="", ctx=None):
+    """Open a WeChat chat by its name (the native side clicks it with the real pointer, once the owner's hands rest)."""
+    name = str(args.get("name") or "").strip()
+    if not name:
+        return _result(False, "没说要打开哪段对话（name）。")
+    window = _window_arg(args, hint)
+    target, err = _resolve(native_call, window or hana_chat.WECHAT)
+    if target is None:
+        return _result(False, err + "，没有打开。")
+    if str(target.get("bundle") or "") != hana_chat.WECHAT:
+        return _result(False, "只有微信的对话能按名字点开；%s 这里不行。" % (target.get("app") or "这个窗口"))
+    res = native_call("openChat", {"window": str(target.get("id") or ""), "name": name}, 25)
+    if not isinstance(res, dict):
+        return _result(False, "Tako 没回应（它可能没在运行）。")
+    if res.get("needsFront"):
+        return _result(False, "微信现在不在前台（或手没停），没能点开「%s」，也没有把窗口切过来。主人回到微信再试，或用 fill_input 的 chat。" % name, needsFront=True)
+    if res.get("ok"):
+        return _result(True, "微信现在开着「%s」。" % name)
+    return _result(False, str(res.get("error") or "没能打开「%s」。" % name))
+
+
+def listen(args, native_call, hint="", ctx=None):
+    """Class listening: start / note / read / stop, kept by the adapter's Listening object."""
+    listening = (ctx or {}).get("listen")
+    if listening is None:
+        return _result(False, "听课这一批还没连上（Tako 的适配器没有在运行）。")
+    res = listening.tool(args, native_call, hint or "")
+    return _result(bool(res.get("ok")), res.get("text") or "")
+
+
+def remind_at_arrival(args, native_call, hint="", ctx=None):
+    """An arrival item: what to say when the owner gets to a chat or window."""
+    store = (ctx or {}).get("arrivals")
+    if store is None:
+        return _result(False, "到场提醒现在不能用（没连上 Tako）。")
+    res = store.tool(args, session_path=str((ctx or {}).get("sessionPath") or ""))
+    return _result(bool(res.get("ok")), res.get("text") or "")
+
+
 _DISPATCH = {
     "list_windows": list_windows,
     "look_at_window": look_at_window,
@@ -272,11 +369,16 @@ _DISPATCH = {
     "run_in_app": run_in_app,
     "point_at": point_at,
     "look_at_file": look_at_file,
+    "read_wechat": read_wechat,
+    "chat_messages": chat_messages,
+    "open_chat": open_chat,
+    "listen": listen,
+    "remind_at_arrival": remind_at_arrival,
 }
 TOOL_NAMES = tuple(_DISPATCH)
 
 
-def run_tool(name, args, native_call, window_hint=""):
+def run_tool(name, args, native_call, window_hint="", ctx=None):
     """One tool call from the App. Never raises: trouble comes back as the fixed line the model can read."""
     try:
         handler = _DISPATCH.get(name)
@@ -284,6 +386,6 @@ def run_tool(name, args, native_call, window_hint=""):
             return _result(False, "没有这个工具：%s" % name)
         if not isinstance(args, dict):
             args = {}
-        return handler(args, native_call, window_hint or "")
+        return handler(args, native_call, window_hint or "", ctx if isinstance(ctx, dict) else {})
     except Exception as exc:
         return _result(False, "这一步出错了（%s），没有做成。" % type(exc).__name__)

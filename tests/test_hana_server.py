@@ -533,6 +533,115 @@ class HanaServerTest(unittest.TestCase):
                     pass
 
 
+    # ---- batch 4: leading hint, arrivals, reminders, listen --------------------
+
+    def wait_prompt(self, needle, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for m in FAKE.seen:
+                if m.get("type") == "prompt" and needle in str(m.get("text") or ""):
+                    return m
+            time.sleep(0.1)
+        return None
+
+    def test_tako_leading_line_tells_the_model_about_automation_and_notify(self):
+        r = self.say("十分钟后叫我", )
+        self.assertTrue(r.get("ok"))
+        turn = wait_turn("desktop")
+        self.assertEqual(turn.get("state"), "done")
+        prompt = FAKE.seen[-1].get("text")
+        self.assertIn("automation", prompt)
+        self.assertIn("notify", prompt)
+        self.assertIn("remind_at_arrival", prompt)
+        self.assertIn("scheduleType", prompt)
+
+    def test_arrival_item_fires_once_when_that_chat_is_confirmed(self):
+        hana_server._ARRIVALS.items.clear()
+        try:
+            res = post("/tool", {"name": "remind_at_arrival", "args": {"chat": "张三", "text": "把合同发他"}})
+            self.assertTrue(res.get("ok"), res)
+            self.assertIn("id=w", res["text"])
+            post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "77", "documentKey": ""})
+            post("/current", {"titles": ["李四"], "settled": True, "windowID": "77", "seq": self.seq()})
+            self.assertIsNone(self.wait_prompt("把合同发他", timeout=2))
+            post("/current", {"titles": ["张三"], "settled": True, "windowID": "77", "seq": self.seq()})
+            m = self.wait_prompt("把合同发他")
+            self.assertIsNotNone(m)
+            self.assertIn("（Tako 系统", m["text"])
+            self.assertIn("张三", m["text"])
+            # one shot: coming back to the same chat says nothing again
+            before = len(FAKE.seen)
+            post("/current", {"titles": ["李四"], "settled": True, "windowID": "77", "seq": self.seq()})
+            post("/current", {"titles": ["张三"], "settled": True, "windowID": "77", "seq": self.seq()})
+            time.sleep(1.0)
+            self.assertEqual(len(FAKE.seen), before)
+        finally:
+            hana_server._ARRIVALS.items.clear()
+            hana_server._ARRIVALS._save()
+            post("/desktop", {})
+
+    def test_an_app_window_arrival_fires_when_the_goo_is_stuck_to_it(self):
+        hana_server._ARRIVALS.items.clear()
+        try:
+            res = post("/tool", {"name": "remind_at_arrival", "args": {"app": "Safari", "text": "看那份报价"}})
+            self.assertTrue(res.get("ok"), res)
+            post("/stuck", {"app": "Safari", "bundle": "com.apple.Safari", "title": "Example", "id": "55", "documentKey": ""})
+            m = self.wait_prompt("看那份报价")
+            self.assertIsNotNone(m)
+            self.assertIn("Example", m["text"])
+        finally:
+            hana_server._ARRIVALS.items.clear()
+            hana_server._ARRIVALS._save()
+            post("/desktop", {})
+
+    def test_a_system_reminder_naming_a_chat_comes_up_when_it_opens(self):
+        with hana_server._LOCK:
+            hana_server._SOURCES["reminders"] = []
+            hana_server._SOURCES["fired"].clear()
+        try:
+            res = post("/ladder/sources", {"access": "connected", "reminders": [
+                {"id": "r1", "title": "找张三确认交期", "notes": ""}]})
+            self.assertTrue(res.get("ok"))
+            post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "78", "documentKey": ""})
+            post("/current", {"titles": ["李四"], "settled": True, "windowID": "78", "seq": self.seq()})
+            self.assertIsNone(self.wait_prompt("找张三确认交期", timeout=2))
+            post("/current", {"titles": ["张三"], "settled": True, "windowID": "78", "seq": self.seq()})
+            m = self.wait_prompt("找张三确认交期")
+            self.assertIsNotNone(m)
+            self.assertIn("提醒事项", m["text"])
+        finally:
+            with hana_server._LOCK:
+                hana_server._SOURCES["reminders"] = []
+                hana_server._SOURCES["fired"].clear()
+            post("/desktop", {})
+
+    def test_listen_pieces_arrive_and_become_words_through_the_adapter(self):
+        listening = hana_server._LISTEN
+        listening.transcribe = lambda path: {"text": "老师说的第一句", "model": "small"}
+        NATIVE_HANDLERS["listenStart"] = lambda cmd: {"ok": True, "title": "线性代数 第3讲 - bilibili"}
+        NATIVE_HANDLERS["listenStop"] = lambda cmd: {"ok": True, "flushed": True}
+        try:
+            res = post("/tool", {"name": "listen", "args": {"action": "start", "window": "42"}})
+            self.assertTrue(res.get("ok"), res)
+            self.assertIn("开始听了", res["text"])
+            hana_server._LISTEN.folder.mkdir(parents=True, exist_ok=True)
+            piece = hana_server._LISTEN.folder / "piece1.f32"
+            piece.write_bytes(b"\x00" * 32)
+            post("/listen/piece", {"path": str(piece)})
+            deadline = time.time() + 5
+            while time.time() < deadline and not listening.lecture["heard"]:
+                time.sleep(0.05)
+            res = post("/tool", {"name": "listen", "args": {"action": "read"}})
+            self.assertIn("老师说的第一句", res["text"])
+            res = post("/tool", {"name": "listen", "args": {"action": "stop"}})
+            self.assertTrue(res.get("ok"), res)
+            self.assertIn("听完了", res["text"])
+        finally:
+            listening.lecture = None
+            listening.transcribe = None
+
+
+
 def big_png(width=800, height=800):
     """A picture with far more detail than a screenshot: bigger than the 400 KB a picture may be sent as."""
     jitter = os.urandom(width * 3)

@@ -3,17 +3,23 @@
 No real Tako, no real window: the native commands are Python callables that
 answer the way Sources/native/Hands.swift and Operate.swift do.
 """
+import json
 import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "Sources/brain"))
 os.environ.setdefault("TAKO_HOME", tempfile.mkdtemp(prefix="tako-tools-home-"))
 
+import hana_arrivals  # noqa: E402
+import hana_chat  # noqa: E402
 import hana_files  # noqa: E402
+import hana_fills  # noqa: E402
+import hana_listen  # noqa: E402
 import hana_tools  # noqa: E402
 
 
@@ -128,28 +134,39 @@ class FillInputTest(unittest.TestCase):
         self.assertIn("没找到窗口", res["text"])
         self.assertEqual(fake.commands(), ["resolve"])
 
-    def test_needs_front_is_not_done_and_does_not_retry(self):
+    def test_needs_front_is_queued_not_failed_with_a_clear_receipt(self):
+        fired = []
+        queue = hana_fills.FillQueue()
         fake = FakeNative({"resolve": self.resolve,
-                           "fill": {"ok": False, "needsFront": True, "error": "这一步后台做不了：要真键鼠，Safari 不在前台"}})
-        res = hana_tools.run_tool("fill_input", {"text": "x"}, fake)
-        self.assertFalse(res["ok"])
-        self.assertTrue(res.get("needsFront"))
-        self.assertTrue(res["text"].startswith("还没做："))
-        self.assertEqual(fake.commands(), ["resolve", "fill"])
+                           "fill": {"ok": False, "needsFront": True, "why": "not_front", "id": 5, "app": "Safari",
+                                    "bundle": "com.apple.Safari", "error": "这一步后台做不了：要真键鼠，Safari 不在前台"},
+                           "isBack": {"ok": False, "front": False, "app": "Safari"}})
+        ctx = {"sessionPath": "sp1", "queue": queue, "teller": lambda sp, line: fired.append((sp, line))}
+        try:
+            res = hana_tools.run_tool("fill_input", {"text": "x"}, fake, ctx=ctx)
+            self.assertTrue(res["ok"], res)
+            self.assertIn("排着", res["text"])
+            self.assertIn("切过去就放", res["text"])
+            self.assertEqual(fake.commands()[:2], ["resolve", "fill"])
+            held = queue.for_session("sp1")
+            self.assertEqual(len(held), 1)
+            self.assertEqual(held[0]["what"], "这段话")
+            # the same destination replaces the older hand-over; another chat gets its own
+            hana_tools.run_tool("fill_input", {"text": "x"}, fake, ctx=ctx)
+            self.assertEqual(len(queue.for_session("sp1")), 1)
+            cancelled = hana_tools.run_tool("fill_input", {"cancel": True}, fake, ctx=ctx)
+            self.assertTrue(cancelled["ok"])
+            self.assertIn("不放了", cancelled["text"])
+            self.assertEqual(queue.for_session("sp1"), [])
+        finally:
+            queue.drop("sp1")
 
-    def test_wechat_is_refused_with_reason(self):
+    def test_wechat_without_chat_cannot_tell_which_conversation(self):
         fake = FakeNative({"resolve": {"ok": True, "id": 7, "app": "微信", "bundle": "com.tencent.xinWeChat", "title": "微信"}})
         res = hana_tools.run_tool("fill_input", {"text": "在吗", "window": "微信"}, fake)
         self.assertFalse(res["ok"])
-        self.assertIn("微信", res["text"])
+        self.assertIn("chat", res["text"])
         self.assertEqual(fake.commands(), ["resolve"])
-
-    def test_chat_parameter_is_refused_with_reason(self):
-        fake = FakeNative()
-        res = hana_tools.run_tool("fill_input", {"text": "在吗", "chat": "张三"}, fake)
-        self.assertFalse(res["ok"])
-        self.assertIn("还没接上", res["text"])
-        self.assertEqual(fake.calls, [])
 
     def test_refused_floor_and_unverified_receipts_are_kept(self):
         fake = FakeNative({"resolve": self.resolve,
@@ -160,6 +177,247 @@ class FillInputTest(unittest.TestCase):
                            "fill": {"ok": False, "attempted": True, "unverified": True, "error": "粘贴了一次，但读回没看到这段话"}})
         res = hana_tools.run_tool("fill_input", {"text": "x"}, fake)
         self.assertIn("不要重复粘贴", res["text"])
+
+
+class WechatFillTest(unittest.TestCase):
+    WX = "com.tencent.xinWeChat"
+    RESOLVE = {"ok": True, "id": 7, "app": "微信", "bundle": WX, "title": "微信"}
+
+    def test_chat_is_proved_from_the_title_and_filled_with_that_proof(self):
+        fake = FakeNative({"resolve": self.RESOLVE,
+                           "titles": {"ok": True, "lines": ["张三"], "others": []},
+                           "fill": {"ok": True, "message": "已填入，没有发送，等 用户 自己发。"}})
+        res = hana_tools.run_tool("fill_input", {"text": "在吗", "chat": "张三"}, fake)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(fake.arg("fill", "window"), "7")
+        self.assertEqual(fake.arg("fill", "chatProof"), ["张三"])
+        self.assertEqual(fake.commands(), ["resolve", "titles", "fill"])
+        self.assertEqual(fake.arg("resolve", "window"), self.WX)
+
+    def test_another_chat_is_opened_first_then_filled(self):
+        seen = {"titles": 0}
+
+        def titles(cmd):
+            seen["titles"] += 1
+            return {"ok": True, "lines": ["张三" if seen["titles"] > 1 else "李四"], "others": []}
+        fake = FakeNative({"resolve": self.RESOLVE, "titles": titles,
+                           "openChat": lambda cmd: {"ok": True} if cmd.get("name") == "张三" else {"ok": False},
+                           "fill": {"ok": True, "message": "已填入，没有发送，等 用户 自己发。"}})
+        res = hana_tools.run_tool("fill_input", {"text": "在吗", "chat": "张三"}, fake)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(fake.arg("openChat", "name"), "张三")
+        self.assertEqual(fake.arg("fill", "chatProof"), ["张三"])
+        self.assertEqual(fake.commands(), ["resolve", "titles", "openChat", "titles", "fill"])
+
+    def test_open_chat_needs_the_front_queues_instead_of_failing(self):
+        queue = hana_fills.FillQueue()
+        fake = FakeNative({"resolve": self.RESOLVE,
+                           "titles": {"ok": True, "lines": ["李四"], "others": []},
+                           "openChat": {"ok": False, "needsFront": True, "why": "not_front", "id": 7,
+                                         "bundle": self.WX, "app": "微信", "error": "微信不在前台"},
+                           "isBack": {"ok": False, "front": False, "app": "微信"}})
+        ctx = {"sessionPath": "sp2", "queue": queue, "teller": lambda sp, line: None}
+        try:
+            res = hana_tools.run_tool("fill_input", {"text": "在吗", "chat": "张三"}, fake, ctx=ctx)
+            self.assertTrue(res["ok"], res)
+            self.assertIn("排着", res["text"])
+            self.assertNotIn("fill", fake.commands())
+            self.assertEqual(queue.for_session("sp2")[0]["where"], "微信「张三」")
+        finally:
+            queue.drop("sp2")
+
+    def test_title_mismatch_in_the_open_chat_fills_nothing(self):
+        fake = FakeNative({"resolve": self.RESOLVE,
+                           "titles": {"ok": True, "lines": ["李四"], "others": []},
+                           "fill": {"ok": True}})
+        place = {"kind": "chat", "chatApp": True, "chatName": "张三", "app": "微信"}
+        res = hana_tools.run_tool("fill_input", {"text": "在吗"}, fake, ctx={"place": place, "sessionPath": "sp3"})
+        self.assertFalse(res["ok"])
+        self.assertIn("对不上", res["text"])
+        self.assertNotIn("fill", fake.commands())
+        self.assertNotIn("openChat", fake.commands())
+
+    def test_the_typed_chat_here_is_filled_without_searching(self):
+        fake = FakeNative({"resolve": self.RESOLVE,
+                           "titles": {"ok": True, "lines": ["张三"], "others": []},
+                           "fill": {"ok": True, "message": "已填入，没有发送，等 用户 自己发。"}})
+        place = {"kind": "chat", "chatApp": True, "chatName": "张三", "app": "微信"}
+        res = hana_tools.run_tool("fill_input", {"text": "在吗", "chat": "张三"}, fake, ctx={"place": place})
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("openChat", fake.commands())
+
+    def test_unverified_paste_is_final_and_never_queued(self):
+        queue = hana_fills.FillQueue()
+        fake = FakeNative({"resolve": self.RESOLVE,
+                           "titles": {"ok": True, "lines": ["张三"], "others": []},
+                           "fill": {"ok": False, "attempted": True, "unverified": True, "error": "粘贴了一次，但读回没看到这段话"}})
+        ctx = {"sessionPath": "sp4", "queue": queue}
+        res = hana_tools.run_tool("fill_input", {"text": "在吗", "chat": "张三"}, fake, ctx=ctx)
+        self.assertFalse(res["ok"])
+        self.assertIn("不要重复粘贴", res["text"])
+        self.assertEqual(queue.for_session("sp4"), [])
+
+
+class WebFillTest(unittest.TestCase):
+    CHROME = {"ok": True, "id": 5, "app": "Google Chrome", "bundle": "com.google.Chrome", "title": "Song",
+              "frame": {"x": 0, "y": 0, "w": 100, "h": 100}}
+
+    def script(self, cmd):
+        source = cmd.get("script") or ""
+        if "repeat with w in windows" in source:
+            return {"ok": True, "output": "77\t0\t0\t100\t100\thttps://x/song\tSong"}
+        for name in ("start", "check", "paste", "type", "reselect"):
+            if '\\"%s\\"' % name in source:
+                if name == "start":
+                    return {"ok": True, "output": json.dumps({"pending": True, "name": "Song Title"})}
+                if name == "paste":
+                    return {"ok": True, "output": json.dumps({"pending": True})}
+                if name == "check":
+                    return {"ok": True, "output": json.dumps({"ok": True, "name": "Song Title", "length": 2})}
+        return {"ok": False, "error": "unexpected script"}
+
+    def test_a_page_field_is_filled_from_inside_and_read_back(self):
+        fake = FakeNative({"resolve": self.CHROME, "script": self.script})
+        res = hana_tools.run_tool("fill_input", {"text": "你好", "field": "Song Title"}, fake)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("Song Title", res["text"])
+        self.assertIn("读回核对一致", res["text"])
+        self.assertIn("没有点任何按钮", res["text"])
+        self.assertNotIn("fill", fake.commands())
+        script_calls = [c for c in fake.calls if c["command"] == "script"]
+        self.assertTrue(script_calls)
+        self.assertEqual(script_calls[0]["args"].get("bundle"), "com.google.Chrome")
+        self.assertEqual(script_calls[0]["args"].get("window"), "5")
+
+    def test_when_the_page_code_cannot_run_it_says_why_and_falls_back(self):
+        def script(cmd):
+            return {"ok": False, "error": "JavaScript for Apple Events turned off"}
+        fake = FakeNative({"resolve": self.CHROME, "script": script, "fill": {"ok": True, "message": "已填入，没有发送，等 用户 自己发。"}})
+        res = hana_tools.run_tool("fill_input", {"text": "你好", "field": "Song Title"}, fake)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("后台填法没用上", res["text"])
+        self.assertEqual(fake.arg("fill", "window"), "5")
+
+
+class OtherToolsTest(unittest.TestCase):
+    def test_read_wechat_prints_recent_messages_or_says_it_cannot(self):
+        class FakeWeChat:
+            available = True
+            why = ""
+            sessions = {"wx_z": 10}
+
+            def read(self, username, after, limit):
+                return [{"id": 1, "time": "10:01", "is_me": False, "who": "张三", "text": "微信里的一句话"}]
+        import wechat_reader
+        old = wechat_reader.find_chats
+        wechat_reader.find_chats = lambda q: [{"username": "wx_z", "name": "张三"}] if "张" in q else []
+        try:
+            res = hana_tools.run_tool("read_wechat", {"chat": "张三"}, FakeNative(), ctx={"wechat": FakeWeChat()})
+            self.assertTrue(res["ok"], res)
+            self.assertIn("对话：张三", res["text"])
+            self.assertIn("微信里的一句话", res["text"])
+            res = hana_tools.run_tool("read_wechat", {"chat": "李四"}, FakeNative(), ctx={"wechat": FakeWeChat()})
+            self.assertFalse(res["ok"])
+            self.assertIn("没找到", res["text"])
+        finally:
+            wechat_reader.find_chats = old
+        res = hana_tools.run_tool("read_wechat", {"chat": "张三"}, FakeNative(), ctx={"wechat": None})
+        self.assertFalse(res["ok"])
+        self.assertIn("读不到微信", res["text"])
+        self.assertFalse(hana_tools.run_tool("read_wechat", {}, FakeNative()) ["ok"])
+
+    def test_chat_messages_reads_the_dingtalk_window_it_is_asked_about(self):
+        DT = hana_chat.DINGTALK
+        resolve = {"ok": True, "id": 9, "app": "钉钉", "bundle": DT, "title": "钉钉"}
+        def messages(cmd):
+            return {"ok": True, "chat": "项目组", "about": "", "rows": [
+                {"me": False, "who": "老王", "time": "10:01", "text": "第一条"},
+                {"me": True, "who": "", "time": "10:02", "text": "第二条"}]}
+        fake = FakeNative({"resolve": resolve, "chatMessages": messages})
+        res = hana_tools.run_tool("chat_messages", {"chat": "项目组"}, fake)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("对话：项目组", res["text"])
+        self.assertIn("[10:01] 老王: 第一条", res["text"])
+        self.assertIn("[10:02] 我: 第二条", res["text"])
+        self.assertEqual(fake.arg("chatMessages", "window"), "9")
+        res = hana_tools.run_tool("chat_messages", {"chat": "另一个"}, fake)
+        self.assertFalse(res["ok"])
+        self.assertIn("不是", res["text"])
+        fake = FakeNative({"resolve": {"ok": True, "id": 3, "app": "Safari", "bundle": "com.apple.Safari", "title": "T"}})
+        self.assertFalse(hana_tools.run_tool("chat_messages", {}, fake)["ok"])
+
+    def test_open_chat_opens_what_was_named_and_says_when_front_needed(self):
+        WX = "com.tencent.xinWeChat"
+        resolve = {"ok": True, "id": 7, "app": "微信", "bundle": WX, "title": "微信"}
+        fake = FakeNative({"resolve": resolve, "openChat": {"ok": True}})
+        res = hana_tools.run_tool("open_chat", {"name": "张三"}, fake)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("张三", res["text"])
+        self.assertEqual(fake.arg("openChat", "name"), "张三")
+        fake = FakeNative({"resolve": resolve, "openChat": {"ok": False, "needsFront": True, "error": "微信不在前台"}})
+        res = hana_tools.run_tool("open_chat", {"name": "张三"}, fake)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("needsFront"))
+        self.assertIn("不在前台", res["text"])
+        self.assertFalse(hana_tools.run_tool("open_chat", {}, FakeNative())["ok"])
+
+    def test_listen_start_note_read_stop(self):
+        base = tempfile.mkdtemp(prefix="tako-listen-")
+        listening = hana_listen.Listening(base)
+        listening.transcribe = lambda path: {"text": "老师讲的第一句", "model": "small"}
+        fake = FakeNative({"listenStart": {"ok": True, "title": "线性代数 第3讲 - bilibili"},
+                           "listenStop": {"ok": True, "flushed": True}})
+        ctx = {"listen": listening}
+        res = hana_tools.run_tool("listen", {"action": "start", "window": "42"}, fake, ctx=ctx)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("开始听了", res["text"])
+        self.assertEqual(fake.arg("listenStart", "window"), "42")
+        folder = pathlib.Path(base) / "listening"
+        folder.mkdir(parents=True, exist_ok=True)
+        piece = folder / "one.f32"
+        piece.write_bytes(b"\x00" * 64)
+        listening.piece(str(piece))
+        deadline = time.time() + 5
+        while time.time() < deadline and not listening.lecture["heard"]:
+            time.sleep(0.05)
+        res = hana_tools.run_tool("listen", {"action": "note", "text": "记住这个定理"}, fake, ctx=ctx)
+        self.assertIn("记下了", res["text"])
+        res = hana_tools.run_tool("listen", {"action": "read"}, fake, ctx=ctx)
+        self.assertIn("老师讲的第一句", res["text"])
+        self.assertIn("记住这个定理", res["text"])
+        res = hana_tools.run_tool("listen", {"action": "stop"}, fake, ctx=ctx)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("听完了", res["text"])
+        self.assertIn("课堂笔记", res["text"])
+        self.assertFalse(hana_tools.run_tool("listen", {"action": "read"}, fake, ctx=ctx)["ok"])
+        self.assertFalse(hana_tools.run_tool("listen", {"action": "start"}, FakeNative(), ctx={"listen": None})["ok"])
+
+    def test_remind_at_arrival_add_list_cancel_and_fire(self):
+        path = pathlib.Path(tempfile.mkdtemp(prefix="tako-arrive-")) / "arrivals.json"
+        fired = []
+        store = hana_arrivals.Arrivals(path, on_fire=lambda item, place: fired.append((item, place)))
+        ctx = {"arrivals": store, "sessionPath": "/x/agents/hanako/sessions/a.jsonl"}
+        res = hana_tools.run_tool("remind_at_arrival", {"chat": "张三", "text": "问他合同什么时候回"}, FakeNative(), ctx=ctx)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("id=w1", res["text"])
+        res = hana_tools.run_tool("remind_at_arrival", {"app": "Safari", "title": "Example", "text": "看那个报价"}, FakeNative(), ctx=ctx)
+        self.assertTrue(res["ok"], res)
+        listing = hana_tools.run_tool("remind_at_arrival", {"action": "list"}, FakeNative(), ctx=ctx)
+        self.assertIn("张三", listing["text"])
+        self.assertIn("Safari", listing["text"])
+        got = store.fire_chat("张三", "微信")
+        store.fire_all(got, {"key": "wechat:wx_z"})
+        store.fire_all(store.fire_chat("李四", "微信"), {"key": "x"})
+        self.assertEqual(len(fired), 1)
+        self.assertIn("合同", fired[0][0]["text"])
+        got = store.fire_window("Safari", "Example - 首页")
+        store.fire_all(got, {"key": "w"})
+        self.assertEqual(len(fired), 2)
+        self.assertEqual(store.fire_window("Safari", "Example - 首页"), [])
+        res = hana_tools.run_tool("remind_at_arrival", {"action": "cancel", "id": "nope"}, FakeNative(), ctx=ctx)
+        self.assertFalse(res["ok"])
+        res = hana_tools.run_tool("remind_at_arrival", {"text": "没有地点"}, FakeNative(), ctx=ctx)
+        self.assertFalse(res["ok"])
 
 
 class OperateWindowTest(unittest.TestCase):
@@ -341,7 +599,8 @@ class DispatchTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("出错了（RuntimeError）", res["text"])
         self.assertEqual(hana_tools.TOOL_NAMES, ("list_windows", "look_at_window", "fill_input", "operate_window",
-                                                 "run_in_app", "point_at", "look_at_file"))
+                                                 "run_in_app", "point_at", "look_at_file", "read_wechat", "chat_messages",
+                                                 "open_chat", "listen", "remind_at_arrival"))
 
 
 if __name__ == "__main__":
