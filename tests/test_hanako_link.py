@@ -26,6 +26,10 @@ SESSIONS = [
     {"sessionId": "sess_old", "path": "/x/agents/hanako/sessions/old.jsonl", "modified": "2026-12-30T10:00:00Z", "agentId": "hanako"},
     {"sessionId": "sess_new", "path": "/x/agents/hanako/sessions/new.jsonl", "modified": "2027-01-01T11:00:00Z", "agentId": "hanako"},
 ]
+MESSAGES = [
+    {"role": "user", "displayText": "你好", "content": "你好"},
+    {"role": "assistant", "content": "<mood>\nVibe: 平静\n</mood>\n\n在。"},
+]
 
 
 def ws_frame(text):
@@ -67,6 +71,7 @@ class FakeHanaAgent:
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.seen = []
+        self.created = []
         self.mode = "ok"
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -86,8 +91,31 @@ class FakeHanaAgent:
                 if not chunk:
                     return
                 req += chunk
-            head = req.decode("latin1")
+            head, rest = req.split(b"\r\n\r\n", 1)
+            head = head.decode("latin1")
             target = head.split("\r\n")[0].split()[1]
+            length = 0
+            for line in head.split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    length = int(line.split(":", 1)[1].strip())
+            while len(rest) < length:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            if target.startswith("/api/sessions/messages"):
+                body = json.dumps({"sessionId": "sess_new", "messages": MESSAGES}).encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                             + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                return
+            if target.startswith("/api/sessions/new"):
+                payload = json.loads(rest.decode("utf-8") or "{}")
+                self.created.append(payload)
+                body = json.dumps({"ok": True, "sessionId": "sess_made", "path": "/x/agents/hanako/sessions/made.jsonl",
+                                   "agentId": payload.get("agentId")}).encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                             + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                return
             if target.startswith("/api/sessions"):
                 body = json.dumps(SESSIONS).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
@@ -106,6 +134,10 @@ class FakeHanaAgent:
             msg = json.loads(read_client_frame(conn))
             self.seen.append(msg)
             path = msg.get("sessionPath")
+            if msg.get("type") == "abort":
+                conn.sendall(ws_frame(json.dumps({"type": "abort_result", "status": "accepted", "sessionId": msg.get("sessionId"),
+                                                  "sessionPath": path, "streamId": msg.get("streamId")})))
+                return
             if self.mode == "error":
                 conn.sendall(ws_frame(json.dumps({"type": "error", "message": "正在回上一句", "sessionPath": path})))
                 return
@@ -167,6 +199,65 @@ class HanakoLinkTest(unittest.TestCase):
 
     def test_empty_text_is_refused(self):
         self.assertFalse(hanako_link.deliver("   ", info_path=self.info.name).get("ok"))
+
+    def test_create_session_posts_agent_and_maps_path(self):
+        made = hanako_link.create_session(info_path=self.info.name)
+        self.assertEqual(made.get("sessionId"), "sess_made")
+        self.assertEqual(made.get("sessionPath"), "/x/agents/hanako/sessions/made.jsonl")
+        self.assertEqual(self.fake.created[-1].get("agentId"), "hanako")
+
+    def test_fetch_messages_returns_what_hanaagent_stores(self):
+        res = hanako_link.fetch_messages("sess_new", "/x/agents/hanako/sessions/new.jsonl", info_path=self.info.name)
+        self.assertEqual(len(res.get("messages") or []), 2)
+        self.assertEqual(res["messages"][0]["displayText"], "你好")
+
+    def test_run_turn_collects_events_after_echo_only(self):
+        self.fake.mode = "ok"
+        events = []
+        handle = hanako_link.TurnHandle("sess_new", "/x/agents/hanako/sessions/new.jsonl")
+        result = hanako_link.run_turn("再问一句", "sess_new", "/x/agents/hanako/sessions/new.jsonl",
+                                      info_path=self.info.name, wait=20, on_event=events.append, handle=handle)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result.get("reply"), "收到，我看看。")
+        deltas = [e for e in events if e.get("type") == "text_delta"]
+        self.assertEqual([e.get("delta") for e in deltas], ["收到", "，我看看。"])
+
+    def test_turn_handle_interject_and_abort_write_ws_frames(self):
+        sent = []
+
+        class FakeWS:
+            def send_text(self, text):
+                sent.append(json.loads(text))
+
+        handle = hanako_link.TurnHandle("sess_new", "/x.jsonl")
+        handle.bind(FakeWS())
+        handle.stream_id = "s_1"
+        self.assertTrue(handle.interject("再加一句"))
+        self.assertTrue(handle.abort())
+        self.assertFalse(handle.abort())   # only once
+        self.assertEqual(sent[0]["type"], "interject")
+        self.assertEqual(sent[0]["sessionId"], "sess_new")
+        self.assertEqual(sent[1]["type"], "abort")
+        self.assertEqual(sent[1]["streamId"], "s_1")
+        self.assertEqual(sent[1]["sessionPath"], "/x.jsonl")
+
+    def test_abort_over_a_new_connection_waits_for_abort_result(self):
+        handler = lambda conn: None
+        import socket as _socket
+        ws = hanako_link._WS(self.fake.port, "tok")
+        ws.send_text(json.dumps({"type": "abort", "sessionId": "sess_new", "sessionPath": "/x.jsonl", "streamId": "s_1"}))
+        ws.sock.settimeout(3.0)
+        reply = None
+        for _ in range(10):
+            try:
+                reply = ws.recv_json()
+            except _socket.timeout:
+                continue
+            if isinstance(reply, dict) and reply.get("type") == "abort_result":
+                break
+        ws.close()
+        self.assertEqual(reply.get("type"), "abort_result")
+        self.assertEqual(reply.get("status"), "accepted")
 
 
 if __name__ == "__main__":

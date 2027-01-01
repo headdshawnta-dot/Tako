@@ -4,22 +4,33 @@
 The native app (Swift) starts this script with `--with-app`, reads one line
 from stdout that starts with http://127.0.0.1: and then talks to it:
 
-  GET  /                the panel page
+  GET  /                the panel page (with ?t=<token>)
+  GET  /state           snapshot: gen, place, stuck, turns
+  GET  /history         one place's conversation, read from HanaAgent
   GET  /native/next     long poll (hold up to 20s, answer {} when empty)
   POST /native/result   {"id": ..., "result": {...}}
   POST /native/current  {"id": ...}
   POST /stuck           {"app","bundle","title","id","documentKey"}
   POST /watching        {"on": bool}
   POST /desktop         {}
+  POST /ask             {"text": ...}   what the owner said (panel page or the speaking key)
+  POST /panel-say       {"text", "key", "files", "points"}
+  POST /stop            {"key"}
 
-Commands come from Hanako through a file bridge (no sockets needed on her
-side): drop a JSON file into <bridge>/requests/, the native posts the result
-into <bridge>/results/<id>.json.  The bridge lives under Tako's own home:
+Every place (a window, the desktop) keeps its own HanaAgent session: the
+mapping lives in <bridge>/sessions.json, and a new session is made on
+HanaAgent (POST /api/sessions/new) the first time a place speaks. What a
+turn is doing (starting / running / stopping / done / failed, its live
+reply and error) lives in memory and is served by /state.
+
+The bridge lives under Tako's own home:
 
   ~/Library/Application Support/Tako/hana-bridge/
-      requests/   Hanako -> native   {"id": "...", "command": "look", ...}
+      token       this run's token (0600, rewritten on every start)
+      sessions.json   place key -> HanaAgent session
+      requests/   adapter -> native   {"id": "...", "command": "look", ...}
       inflight/   picked up, waiting for the result
-      results/    native -> Hanako   {"id": "...", "result": {...}}
+      results/    native -> adapter   {"id": "...", "result": {...}}
       panel/      what was typed in the panel
       state.json  the last window it stuck to / watching flag
 """
@@ -28,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -45,14 +57,13 @@ INFLIGHT_DIR = BRIDGE / "inflight"
 RESULT_DIR = BRIDGE / "results"
 PANEL_DIR = BRIDGE / "panel"
 STATE_FILE = BRIDGE / "state.json"
+SESSIONS_FILE = BRIDGE / "sessions.json"
+TOKEN_FILE = BRIDGE / "token"
 
 for d in (REQ_DIR, INFLIGHT_DIR, RESULT_DIR, PANEL_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-DELIVERY_LOCK = threading.Lock()
-DELIVERY = {"state": "idle", "at": None, "error": None, "reply": None}
-
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _STATE = {"stuck": None, "watching": False, "updated": None}
 if STATE_FILE.exists():
     try:
@@ -60,154 +71,653 @@ if STATE_FILE.exists():
     except Exception:
         pass
 
-
-def _save_state() -> None:
+_SESSIONS = {"version": 1, "sessions": {}}
+if SESSIONS_FILE.exists():
     try:
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_STATE, ensure_ascii=False), "utf-8")
-        os.replace(tmp, STATE_FILE)
+        loaded = json.loads(SESSIONS_FILE.read_text("utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
+            _SESSIONS["sessions"] = loaded["sessions"]
     except Exception:
         pass
+
+_TURNS: dict[str, dict] = {}   # place key -> the last turn seen there (in memory only)
+_GEN = 0
+_TOKEN = ""
+_CREATING = threading.Lock()
 
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _pinned_session():
-    try:
-        cfg = json.loads((BRIDGE / "config.json").read_text("utf-8"))
-        v = str(cfg.get("hanako_session_id") or "").strip()
-        return v or None
-    except Exception:
-        return None
-
-
-def _deliver(text: str) -> None:
-    """面板里留下的话交给 Hanako 的会话，一条一条来。"""
-    with DELIVERY_LOCK:
-        with _LOCK:
-            DELIVERY.update(state="sending", at=_now(), error=None, reply=None)
-        result = hanako_link.deliver(text, pinned=_pinned_session())
-        with _LOCK:
-            if result.get("ok"):
-                DELIVERY.update(state="done", at=_now(), error=None,
-                                reply=(result.get("reply") or "")[:2000])
-            else:
-                DELIVERY.update(state="failed", at=_now(), error=result.get("error") or "没送到", reply=None)
+def _bump() -> int:
+    global _GEN
+    with _LOCK:
+        _GEN += 1
+        return _GEN
 
 
 def _atomic_write(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
     os.replace(tmp, path)
 
 
-def _take_request():
-    """Oldest request file, moved to inflight. Returns the parsed dict or None."""
-    with _LOCK:
-        files = sorted(p for p in REQ_DIR.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
-        if not files:
-            return None
-        src = files[0]
-        dst = INFLIGHT_DIR / src.name
-        try:
-            os.replace(src, dst)
-        except FileNotFoundError:
-            return None
+def _save_state() -> None:
     try:
-        cmd = json.loads(dst.read_text("utf-8"))
+        _atomic_write(STATE_FILE, _STATE)
     except Exception:
-        dst.rename(INFLIGHT_DIR / (dst.name + ".bad"))
-        return None
-    if not isinstance(cmd, dict) or not cmd.get("id") or not cmd.get("command"):
-        dst.rename(INFLIGHT_DIR / (dst.name + ".bad"))
-        return None
-    return cmd
+        pass
 
+
+def _save_sessions() -> None:
+    try:
+        _atomic_write(SESSIONS_FILE, _SESSIONS)
+    except Exception:
+        pass
+
+
+def _place() -> dict:
+    """Where the panel is now: the window Tako is stuck to, or the desktop."""
+    with _LOCK:
+        stuck = _STATE.get("stuck") or None
+    if stuck and str(stuck.get("id") or "") not in ("", "0") and (stuck.get("bundle") or stuck.get("app")):
+        key = "window:%s:%s" % (stuck.get("bundle") or stuck.get("app"), stuck.get("id"))
+        return {"key": key, "app": stuck.get("app") or "", "title": stuck.get("title") or "", "window": stuck.get("id")}
+    return {"key": "desktop", "app": "", "title": ""}
+
+
+def _session_for(key: str) -> dict:
+    """A place's HanaAgent session; made on first use. Raises LinkError."""
+    with _LOCK:
+        entry = _SESSIONS["sessions"].get(key)
+        if entry and entry.get("sessionId") and entry.get("sessionPath"):
+            entry["lastUsed"] = _now()
+            _save_sessions()
+            return dict(entry)
+    with _CREATING:
+        with _LOCK:
+            entry = _SESSIONS["sessions"].get(key)
+            if entry and entry.get("sessionId") and entry.get("sessionPath"):
+                return dict(entry)
+        created = hanako_link.create_session()
+        entry = {"sessionId": created["sessionId"], "sessionPath": created["sessionPath"],
+                 "created": _now(), "lastUsed": _now()}
+        with _LOCK:
+            _SESSIONS["sessions"][key] = entry
+            _save_sessions()
+        return dict(entry)
+
+
+def _new_turn(key: str, text: str, entry: dict | None) -> dict:
+    return {
+        "key": key, "state": "starting",
+        "sessionId": (entry or {}).get("sessionId"), "sessionPath": (entry or {}).get("sessionPath"),
+        "userText": text, "reply": "", "error": None, "aborted": False, "tool": "",
+        "streamId": None, "clientMessageId": "tako-%s" % secrets.token_hex(8),
+        "started": _now(), "updated": _now(), "handle": None, "pending": [], "wantAbort": False,
+    }
+
+
+def _fail_turn(key: str, text: str, error: str) -> None:
+    with _LOCK:
+        prev = _TURNS.get(key) or {}
+        turn = _new_turn(key, text, None)
+        turn["state"] = "failed"
+        turn["error"] = error
+        # keep what was said before in this place, so the panel still shows the conversation
+        turn["historyDone"] = prev.get("historyDone")
+        _TURNS[key] = turn
+        _bump()
+
+
+# ---------------------------------------------------------------- native commands
+
+def _native_call(command: str, args: dict | None = None, timeout: float = 15.0):
+    """Drop one command in the bridge and wait for the native app's result."""
+    rid = "n" + secrets.token_hex(6)
+    body = dict({"id": rid, "command": command}, **(args or {}))
+    _atomic_write(REQ_DIR / (rid + ".json"), body)
+    result_path = RESULT_DIR / (rid + ".json")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if result_path.exists():
+            try:
+                data = json.loads(result_path.read_text("utf-8"))
+            except Exception:
+                data = {}
+            try:
+                result_path.unlink()
+            except OSError:
+                pass
+            return data.get("result") if isinstance(data, dict) else None
+        time.sleep(0.1)
+    # nobody came: take the request back so it does not run later on its own
+    for leftover in (REQ_DIR / (rid + ".json"), INFLIGHT_DIR / (rid + ".json")):
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
+    return None
+
+
+def _collect_context(place: dict) -> dict | None:
+    """Look at the window the owner is on. None on the desktop."""
+    if place.get("key") == "desktop":
+        return None
+    window = place.get("window")
+    ctx = {"app": place.get("app") or "", "title": place.get("title") or ""}
+    if not window:
+        ctx["error"] = "不知道是哪个窗口"
+        return ctx
+    res = _native_call("look", {"window": str(window)}, timeout=15.0)
+    if not isinstance(res, dict):
+        ctx["error"] = "窗口没看成（Tako 没回应）"
+        return ctx
+    if not res.get("ok"):
+        ctx["error"] = res.get("error") or "窗口没看成"
+        return ctx
+    for k in ("text", "lines", "elements", "image", "note", "document"):
+        if res.get(k):
+            ctx[k] = res[k]
+    return ctx
+
+
+def _compose_prompt(text: str, ctx: dict | None, files: list, points: list) -> str:
+    parts: list[str] = ["（Tako 传话：主人在 Tako 面板上说话，不是开着 HanaAgent 窗口。下面的东西来自 Tako 的看屏。）"]
+    if ctx is None:
+        parts.append("主人在桌面上说话，没贴在窗口上。")
+    else:
+        where = "贴在窗口上：%s%s" % (ctx.get("app") or "（不知道哪个应用）", " ·《%s》" % ctx["title"] if ctx.get("title") else "")
+        parts.append(where)
+        if ctx.get("error"):
+            parts.append("窗口没看成：%s" % ctx["error"])
+        body = ctx.get("text") or ctx.get("lines")
+        if body:
+            parts.append("窗口里能读到的文字：\n" + body)
+        if ctx.get("elements"):
+            parts.append("窗口里能按的东西（编号 角色「名字」 位置）：\n" + ctx["elements"])
+        if ctx.get("image"):
+            parts.append("窗口截图见附件。")
+        if ctx.get("note"):
+            parts.append("备注：%s" % ctx["note"])
+    if points:
+        lines = ["主人圈出来的地方："]
+        for i, p in enumerate(points):
+            if not isinstance(p, dict):
+                continue
+            bits = []
+            if p.get("kind"):
+                bits.append(str(p.get("kind")))
+            name = p.get("name") or p.get("text") or ""
+            if name:
+                bits.append("「%s」" % str(name)[:200])
+            at = p.get("at")
+            if isinstance(at, list) and len(at) == 4:
+                bits.append("位置 %d,%d %dx%d" % (at[0], at[1], at[2], at[3]))
+            if p.get("url"):
+                bits.append(str(p.get("url")))
+            if p.get("path"):
+                bits.append(str(p.get("path")))
+            if p.get("text") and p.get("name"):
+                bits.append("里面写着：%s" % str(p.get("text"))[:500])
+            if p.get("pending"):
+                bits.append("（还没认出来）")
+            lines.append("- （%d）%s" % (i + 1, " ".join(bits) if bits else "一处"))
+        parts.append("\n".join(lines))
+    if files:
+        lines = ["主人拖进来的文件："]
+        for f in files[:20]:
+            if isinstance(f, str) and f.strip():
+                lines.append("- " + f.strip())
+            elif isinstance(f, dict) and f.get("path"):
+                lines.append("- " + str(f.get("path")))
+        parts.append("\n".join(lines))
+    parts.append("主人说：\n" + text)
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- saying and stopping
+
+def _say(key: str, text: str, files: list | None = None, points: list | None = None) -> dict:
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty"}
+    try:
+        entry = _session_for(key)
+    except hanako_link.LinkError as exc:
+        _fail_turn(key, text, str(exc))
+        return {"ok": False, "error": str(exc)}
+
+    with _LOCK:
+        cur = _TURNS.get(key)
+        busy = cur is not None and cur.get("state") in ("starting", "running", "stopping")
+        if busy:
+            handle = cur.get("handle")
+            cid = "tako-%s" % secrets.token_hex(8)
+            if handle is not None and handle.ws is not None:
+                handle.interject("（Tako 传话：主人又说了一句）\n\n主人说：\n" + text, client_message_id=cid)
+            else:
+                cur.setdefault("pending", []).append({"text": "（Tako 传话：主人又说了一句）\n\n主人说：\n" + text,
+                                                       "files": files or [], "points": points or []})
+                cid = None
+            cur["userText"] = ((cur.get("userText") or "") + "\n" + text).strip()
+            cur["updated"] = _now()
+            _bump()
+            return {"ok": True, "joined": True}
+        turn = _new_turn(key, text, entry)
+        _TURNS[key] = turn
+        _bump()
+
+    threading.Thread(target=_run_turn, args=(key, turn, text, files or [], points or [], _place()), daemon=True).start()
+    return {"ok": True}
+
+
+def _stop(key: str | None) -> dict:
+    with _LOCK:
+        if not key:
+            key = _place()["key"]
+        turn = _TURNS.get(key)
+        if not turn or turn.get("state") not in ("starting", "running", "stopping"):
+            return {"ok": False, "error": "现在没有说话"}
+        turn["state"] = "stopping"
+        turn["wantAbort"] = True
+        turn["updated"] = _now()
+        handle = turn.get("handle")
+        if handle is not None and handle.stream_id:
+            handle.abort()
+        _bump()
+        return {"ok": True}
+
+
+def _run_turn(key: str, turn: dict, text: str, files: list, points: list, place: dict) -> None:
+    ctx = _collect_context(place)
+    prompt = _compose_prompt(text, ctx, files, points)
+    images = []
+    if ctx and ctx.get("image"):
+        images.append({"mimeType": "image/jpeg", "data": ctx["image"]})
+
+    handle = hanako_link.TurnHandle(turn["sessionId"], turn["sessionPath"])
+    with _LOCK:
+        if turn is not _TURNS.get(key):
+            return
+        turn["handle"] = handle
+        turn["state"] = "running"
+        turn["updated"] = _now()
+        _bump()
+
+    def on_event(m):
+        _on_event(key, turn, m)
+
+    try:
+        res = hanako_link.run_turn(prompt, turn["sessionId"], turn["sessionPath"], images=images or None,
+                                   client_message_id=turn["clientMessageId"], on_event=on_event, handle=handle)
+    except Exception as exc:  # a broken link must not leave the panel spinning
+        res = {"ok": False, "error": str(exc)}
+    with _LOCK:
+        if turn is not _TURNS.get(key):
+            return
+        turn["handle"] = None
+        if res.get("ok"):
+            turn["state"] = "done"
+            turn["error"] = None
+            turn["aborted"] = bool(res.get("aborted")) or bool(turn.get("aborted"))
+            if not turn.get("reply") and res.get("reply"):
+                turn["reply"] = res.get("reply")
+        else:
+            turn["state"] = "failed"
+            turn["error"] = res.get("error") or "没送到"
+        turn["updated"] = _now()
+        _bump()
+
+
+def _on_event(key: str, turn: dict, m: dict) -> None:
+    t = m.get("type")
+    with _LOCK:
+        if turn is not _TURNS.get(key):
+            return
+        if t == "status" and m.get("streamId"):
+            turn["streamId"] = m["streamId"]
+            handle = turn.get("handle")
+            if handle is not None:
+                if not handle.stream_id:
+                    handle.stream_id = m["streamId"]
+                if turn.get("wantAbort") and not handle.aborted:
+                    handle.abort()
+        elif t == "session_user_message" and m.get("clientMessageId") == turn.get("clientMessageId"):
+            if m.get("streamId"):
+                turn["streamId"] = m["streamId"]
+        elif t == "text_delta":
+            turn["reply"] = (turn.get("reply") or "") + (m.get("delta") or "")
+        elif t == "tool_start":
+            turn["tool"] = str(m.get("name") or "")
+        elif t == "tool_end":
+            turn["tool"] = ""
+        elif t == "stream_turn_end":
+            turn["aborted"] = bool(m.get("aborted"))
+        elif t == "error":
+            turn["error"] = m.get("message") or "Hanako 那边出错"
+        turn["updated"] = _now()
+        pending = turn.get("pending") or []
+        handle = turn.get("handle")
+        if pending and handle is not None and handle.ws is not None and turn.get("streamId"):
+            for item in pending:
+                handle.interject(item["text"], client_message_id="tako-%s" % secrets.token_hex(8))
+            turn["pending"] = []
+        _bump()
+
+
+# ---------------------------------------------------------------- history
+
+_MOOD = re.compile(r"<mood>.*?</mood>", re.S)
+
+
+def _clean(text: str) -> str:
+    return _MOOD.sub("", text or "").strip()
+
+
+def _history(key: str, limit: int = 30) -> dict:
+    with _LOCK:
+        entry = _SESSIONS["sessions"].get(key)
+    if not entry:
+        return {"ok": True, "key": key, "messages": []}
+    try:
+        res = hanako_link.fetch_messages(entry["sessionId"], entry["sessionPath"], limit=limit)
+    except hanako_link.LinkError as exc:
+        return {"ok": False, "error": str(exc), "key": key, "messages": []}
+    out = []
+    for m in res.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "user":
+            text = m.get("displayText") or m.get("content") or ""
+            # what Tako sent opens with the window it saw: the panel shows only the owner's own words
+            if "（Tako 传话" in str(text):
+                mark = "主人说：\n"
+                if mark in str(text):
+                    text = str(text).split(mark, 1)[1]
+        elif role == "assistant":
+            text = _clean(m.get("content") or "")
+        else:
+            continue
+        if not str(text).strip():
+            continue
+        out.append({"role": role, "text": str(text).strip(), "at": m.get("timestamp")})
+    return {"ok": True, "key": key, "sessionId": entry["sessionId"], "messages": out}
+
+
+# ---------------------------------------------------------------- snapshot
+
+def _snapshot() -> dict:
+    with _LOCK:
+        turns = {}
+        for k, t in _TURNS.items():
+            turns[k] = {kk: t.get(kk) for kk in
+                        ("state", "sessionId", "userText", "reply", "error", "aborted", "tool", "started", "updated", "streamId")}
+        return {
+            "gen": _GEN,
+            "stuck": dict(_STATE.get("stuck")) if _STATE.get("stuck") else None,
+            "watching": bool(_STATE.get("watching")),
+            "place": _place(),
+            "turns": turns,
+            "updated": _STATE.get("updated"),
+        }
+
+
+# ---------------------------------------------------------------- panel page
 
 PANEL_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Hanako</title>
+<title>Tako</title>
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 18px 14px; font: 14px/1.55 -apple-system, "PingFang SC", sans-serif;
-         background: #f6f3ec; color: #2b2622; min-height: 100vh; display: flex; flex-direction: column; gap: 10px; }
-  @media (prefers-color-scheme: dark) { body { background: #1c1a17; color: #ece5d8; } textarea { background: #26231f; color: #ece5d8; border-color: #3a352e } button { background: #3a352e; color: #ece5d8 } .hint { color: #9c9488 } .pill { background: #2e2a24 } }
-  header { display: flex; align-items: baseline; gap: 10px; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; background: #f6f3ec; color: #2b2622; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #1c1a17; color: #ece5d8; }
+    textarea { background: #26231f; color: #ece5d8; border-color: #3a352e; }
+    button { background: #3a352e; color: #ece5d8; }
+    .pill { background: #2e2a24; } .hint { color: #9c9488; } .msg.user { background: #2e2a24; }
+    .msg.assistant { background: #26231f; }
+  }
+  #card { height: 100%; padding: 14px 16px 12px; display: flex; flex-direction: column; gap: 8px; }
+  header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
   h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: .02em; }
   .pill { font-size: 12px; padding: 2px 9px; border-radius: 99px; background: #e8e1d2; color: #6d6354; }
-  .where { font-size: 13px; color: #6d6354; min-height: 20px; }
-  textarea { flex: 1; width: 100%; resize: none; border: 1px solid #d5cdbd; border-radius: 10px; padding: 10px 12px;
-             font: inherit; outline: none; }
+  .where { font-size: 13px; color: #6d6354; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 2px; }
+  .msg { max-width: 88%; padding: 8px 11px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: #e8e1d2; }
+  .msg.assistant { align-self: flex-start; background: #ece7db; }
+  .msg.assistant.live { opacity: .92; }
+  .msg.note { align-self: center; background: transparent; color: #8b8275; font-size: 12px; padding: 2px 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 12px; background: #e8e1d2; border-radius: 99px; padding: 2px 9px; color: #6d6354; }
+  textarea { width: 100%; resize: none; border: 1px solid #d5cdbd; border-radius: 10px; padding: 9px 11px; font: inherit; outline: none; height: 64px; }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .btns { display: flex; gap: 6px; align-items: center; }
   button { border: 0; border-radius: 8px; padding: 7px 16px; font: inherit; background: #2b2622; color: #f6f3ec; cursor: pointer; }
+  button[disabled] { opacity: .4; cursor: default; }
+  #stop { background: #b4432f; }
   .hint { font-size: 12px; color: #8b8275; }
 </style>
 </head>
 <body>
-  <div id="card" style="display:flex;flex-direction:column;gap:10px;flex:1">
-  <header><h1>Hanako</h1><span class="pill" id="pill">等待</span></header>
-  <div class="where" id="where">还没贴到窗口上</div>
-  <textarea id="say" autofocus placeholder="对 Hanako 说句话…（会先存下，等 Hanako 下一轮过来读）"></textarea>
-  <div class="row">
-    <span class="hint" id="hint"></span>
-    <button id="send">留下</button>
-  </div>
+  <div id="card">
+    <header><h1>Tako</h1><span class="pill" id="pill">等你说话</span><span class="where" id="where"></span></header>
+    <div id="log"></div>
+    <div class="chips" id="chips"></div>
+    <textarea id="say" placeholder="说句话…（右⌥ 说的话也到这里）"></textarea>
+    <div class="row">
+      <span class="hint" id="hint"></span>
+      <span class="btns"><button id="stop" hidden>停</button><button id="send">说</button></span>
+    </div>
   </div>
 <script>
-  // The native app calls these after load; the minimal panel answers what matters (open/close) and stubs the rest.
+  var TOKEN = "__TOKEN__";
+  var S = { gen: -1, key: null, place: null, turn: null, history: [], sig: "", points: {}, files: [], origin: [0, 0] };
+
   function talk(msg) { try { window.webkit.messageHandlers.goo.postMessage(msg); } catch (e) {} }
   function tellRegion() {
     const h = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
     talk({region: [0, 0, window.innerWidth, h]});
   }
-  function setWidth() {} function setCanMove() {} function setCanRead() {}
-  function setOrigin() {} function openFresh() {}
-  function folderChosen() {} function sayFromKey() {} function setFilePermissionNeeded() {}
-  function setOpen(open) {
-    const card = document.getElementById('card');
-    if (card) { card.style.display = open ? 'flex' : 'none'; }
+  async function api(path, body, isPost) {
+    const url = path + (path.indexOf('?') >= 0 ? '&' : '?') + 't=' + encodeURIComponent(TOKEN);
+    const opts = isPost ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})} : {};
+    const r = await fetch(url, opts);
+    return await r.json();
+  }
+
+  // -- things the native app calls ------------------------------------
+  window.setWidth = function () {};
+  window.setCanMove = function () {};
+  window.setCanRead = function () {};
+  window.setOrigin = function (x, y) { S.origin = [x, y]; };
+  window.setOpen = function (open) {
+    document.body.style.display = open ? '' : 'none';
     talk({open: !!open});
-  }
-  function stateText(s) {
-    var p = document.getElementById('pill'), w = document.getElementById('where');
-    if (!s) return;
-    if (s.stuck && s.stuck.app) {
-      p.textContent = '贴住了';
-      w.textContent = s.stuck.app + (s.stuck.title ? ' · ' + s.stuck.title : '');
-    } else { p.textContent = '等待'; w.textContent = '还没贴到窗口上'; }
-  }
-  var seenDelivery = null;
-  function deliveryLine(d) {
-    var hint = document.getElementById('hint');
-    if (!d || !d.at || d.at === seenDelivery) return;
-    seenDelivery = d.at;
-    if (d.state === 'sending') hint.textContent = 'Hanako 正在回…';
-    else if (d.state === 'failed') hint.textContent = '没送到 Hanako：' + (d.error || '');
-    else if (d.state === 'done') hint.textContent = d.reply ? 'Hanako：' + String(d.reply).slice(0, 200) : 'Hanako 回完了。';
-  }
-  async function tick() {
-    try { const s = await (await fetch('state')).json(); stateText(s); deliveryLine(s.delivery); } catch (e) {}
-    tellRegion();
-    setTimeout(tick, 1500);
-  }
-  tick();
-  window.addEventListener('resize', tellRegion);
-  document.getElementById('send').onclick = async function () {
-    const el = document.getElementById('say'), text = el.value.trim();
-    if (!text) return;
-    const hint = document.getElementById('hint');
-    try {
-      const r = await fetch('panel-say', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                          body: JSON.stringify({text})});
-      if (r.ok) { hint.textContent = '已交给 Hanako。'; el.value = ''; }
-      else { hint.textContent = '没送出去，再试一次。'; }
-    } catch (e) { hint.textContent = '没送出去，再试一次。'; }
   };
+  window.openFresh = function () { S.gen = -1; };
+  window.sayFromKey = function (text, aside) { quickSay(String(text || '')); };
+  window.folderChosen = function () {};
+  window.setFilePermissionNeeded = function () {};
+  window.setLearned = function () {};
+  window.setNotificationNeeded = function () {};
+  window.setHeldItems = function () {};
+  window.setPermissionState = function () {};
+  window.setRepaired = function () {};
+  window.setStatistics = function () {};
+  window.setUpdate = function () {};
+  window.showHistory = function () {};
+  window.chooseModel = function () {};
+  window.showError = function (msg) { setHint(String(msg || '')); };
+  window.wentNowhere = function (msg) { setHint(String(msg || '')); };
+  window.setSkin = function () {};
+  window.setGeometry = function () {};
+  window.setFloating = function () {};
+  window.setDropping = function () {};
+  window.setAiming = function () {};
+  window.setDropping = function () {};
+  window.tickSoon = function () {};
+  window.gooState = '';
+
+  // rings (⌃ on a window) and dropped files come from the native app
+  window.addPoint = function (info) {
+    if (!info || info.n === undefined) return;
+    S.points[info.n] = info;
+    renderChips();
+  };
+  window.dropPoint = function (n) { delete S.points[n]; renderChips(); };
+  window.addFiles = function (paths) {
+    for (const p of (paths || [])) if (p) S.files.push(String(p));
+    renderChips();
+  };
+
+  // -- chips: what will ride along with the next line ------------------
+  function renderChips() {
+    const box = document.getElementById('chips');
+    box.innerHTML = '';
+    const add = (label, remove) => {
+      const el = document.createElement('span');
+      el.className = 'chip';
+      el.textContent = label;
+      el.onclick = remove;
+      box.appendChild(el);
+    };
+    for (const p of Object.values(S.points)) {
+      const nm = p.name || p.text || p.kind || '一处';
+      add('圈了 ' + String(nm).slice(0, 12), () => { const n = p.n; delete S.points[n]; talk({unpoint: n}); renderChips(); });
+    }
+    S.files.forEach((f, i) => add(f.split('/').pop() || f, () => { S.files.splice(i, 1); renderChips(); }));
+  }
+
+  function setHint(text) { document.getElementById('hint').textContent = text || ''; }
+
+  // -- rendering the conversation -------------------------------------
+  function render() {
+    const turn = S.turn;
+    const busy = !!turn && ['starting', 'running', 'stopping'].indexOf(turn.state) >= 0;
+    const sig = JSON.stringify([S.history.length, busy, turn ? turn.userText : '', turn ? turn.reply : '',
+                                turn ? turn.state : '', turn ? turn.error : '', turn ? turn.tool : '']);
+    if (sig === S.sig) return;
+    S.sig = sig;
+    const log = document.getElementById('log');
+    log.innerHTML = '';
+    const add = (role, text, live) => {
+      const el = document.createElement('div');
+      el.className = 'msg ' + role + (live ? ' live' : '');
+      el.textContent = text;
+      log.appendChild(el);
+    };
+    for (const m of S.history) add(m.role === 'user' ? 'user' : 'assistant', m.text, false);
+    if (turn) {
+      if (turn.userText) add('user', turn.userText, busy);
+      if (turn.reply) add('assistant', turn.reply, busy);
+      else if (busy) add('assistant', '…', true);
+      if (turn.state === 'failed' && turn.error) add('note', '没送到：' + turn.error);
+      if (turn.state === 'done' && turn.aborted) add('note', '停下了');
+      if (busy && turn.tool) add('note', '在用 ' + turn.tool);
+    }
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function placeText(place) {
+    if (!place) return '';
+    if (place.key === 'desktop') return '桌面上';
+    return (place.app || '窗口') + (place.title ? ' · ' + place.title : '');
+  }
+  function stateText(place, turn) {
+    const pill = document.getElementById('pill');
+    if (!place) return;
+    if (turn && turn.state === 'starting') pill.textContent = '在看窗口…';
+    else if (turn && turn.state === 'running') pill.textContent = '在回…';
+    else if (turn && turn.state === 'stopping') pill.textContent = '在停…';
+    else if (turn && turn.state === 'failed') pill.textContent = '没送到';
+    else pill.textContent = '等你说话';
+    document.getElementById('where').textContent = placeText(place);
+  }
+
+  async function loadHistory() {
+    try {
+      const h = await api('/history?key=' + encodeURIComponent(S.key || ''));
+      S.history = (h && h.messages) || [];
+      S.sig = '';
+      render();
+    } catch (e) {}
+  }
+
+  let reloadPending = false;
+  async function refresh() {
+    try {
+      const s = await api('/state?after=' + S.gen);
+      if (s && !s.unchanged) {
+        const prevKey = S.key;
+        S.gen = s.gen;
+        S.place = s.place;
+        S.key = s.place ? s.place.key : 'desktop';
+        S.turn = (s.turns && s.turns[S.key]) || null;
+        stateText(S.place, S.turn);
+        if (prevKey !== S.key) {
+          S.history = []; S.sig = '';
+          loadHistory();
+        }
+        const busy = !!S.turn && ['starting', 'running', 'stopping'].indexOf(S.turn.state) >= 0;
+        document.getElementById('stop').hidden = !busy;
+        render();
+        if (!busy && !reloadPending && S.turn && (S.turn.state === 'done' || S.turn.state === 'failed')) {
+          reloadPending = true;
+          loadHistory().then(() => { reloadPending = false; });
+        }
+      }
+    } catch (e) {}
+    tellRegion();
+    setTimeout(refresh, 400);
+  }
+
+  // -- sending --------------------------------------------------------
+  async function send() {
+    const el = document.getElementById('say');
+    const text = el.value.trim();
+    if (!text) return;
+    el.value = '';
+    await quickSay(text);
+  }
+  async function quickSay(text) {
+    if (!text) return;
+    const points = Object.values(S.points);
+    const files = S.files.slice();
+    try {
+      const r = await api('/panel-say', {text: text, key: S.key, files: files, points: points}, true);
+      if (r && r.ok) {
+        S.files = [];
+        if (points.length) { S.points = {}; talk({pointsSent: true}); }
+        renderChips();
+        setHint('说出去了。');
+        S.sig = ''; S.gen = -1;
+      } else {
+        setHint('没送到：' + ((r && r.error) || '再试一次'));
+        document.getElementById('say').value = text;
+      }
+    } catch (e) {
+      setHint('没送到，再试一次。');
+      document.getElementById('say').value = text;
+    }
+  }
+  document.getElementById('send').onclick = send;
+  document.getElementById('stop').onclick = async function () {
+    try { await api('/stop', {key: S.key}, true); S.gen = -1; } catch (e) {}
+  };
+  const sayEl = document.getElementById('say');
+  sayEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+  window.addEventListener('resize', tellRegion);
+  refresh();
 </script>
 </body>
 </html>
@@ -246,18 +756,43 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _allowed(self, parsed) -> bool:
+        q = urllib.parse.parse_qs(parsed.query)
+        given = (q.get("t") or [""])[0] or self.headers.get("X-Tako-Token") or ""
+        return bool(_TOKEN) and secrets.compare_digest(given, _TOKEN)
+
+    def _place_key(self, body: dict) -> str:
+        k = body.get("key")
+        if isinstance(k, str) and k.strip():
+            return k.strip()
+        return _place()["key"]
+
     # -- GET -------------------------------------------------------------
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if not self._allowed(parsed):
+            self._json({"ok": False, "error": "forbidden"}, 403)
+            return
         if path in ("/", "/index.html"):
-            self._send(200, PANEL_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            html = PANEL_HTML.replace("__TOKEN__", _TOKEN)
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/state":
+            q = urllib.parse.parse_qs(parsed.query)
+            after = q.get("after")
             with _LOCK:
-                snap = dict(_STATE)
-                snap["delivery"] = dict(DELIVERY)
-            snap["pending"] = len([p for p in REQ_DIR.iterdir() if p.suffix == ".json"])
-            self._json(snap)
+                gen = _GEN
+            if after and after[0].isdigit() and int(after[0]) == gen:
+                self._json({"gen": gen, "unchanged": True})
+                return
+            self._json(_snapshot())
+            return
+        if path == "/history":
+            q = urllib.parse.parse_qs(parsed.query)
+            key = (q.get("key") or ["desktop"])[0]
+            limit = int((q.get("limit") or ["30"])[0] or 30)
+            self._json(_history(key, limit=min(limit, 100)))
             return
         if path == "/native/next":
             deadline = time.time() + 20.0
@@ -270,14 +805,15 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({})
                     return
                 time.sleep(0.2)
-        if path == "/":
-            self._json({"ok": True})
-            return
         self._json({"ok": False, "error": "not found"}, 404)
 
     # -- POST ------------------------------------------------------------
     def do_POST(self):
-        path = urllib.parse.urlsplit(self.path).path
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if not self._allowed(parsed):
+            self._json({"ok": False, "error": "forbidden"}, 403)
+            return
         body = self._body()
         if path == "/native/result":
             rid = body.get("id")
@@ -292,43 +828,92 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 _STATE["stuck"] = {k: body.get(k) for k in ("app", "bundle", "title", "id", "documentKey")}
                 _STATE["updated"] = _now()
-            _save_state()
+                _save_state()
+                _bump()
             self._json({"ok": True})
             return
         if path == "/watching":
+            on = bool(body.get("on"))
             with _LOCK:
-                _STATE["watching"] = bool(body.get("on"))
+                _STATE["watching"] = on
+                if not on:
+                    _STATE["stuck"] = None
                 _STATE["updated"] = _now()
-            _save_state()
+                _save_state()
+                _bump()
             self._json({"ok": True})
             return
-        if path in ("/desktop", "/ask", "/ladder/next", "/ladder/sources", "/listen/ended", "/conversation/open"):
-            if path == "/ask":
-                text = (body.get("text") or "").strip()
-                if text:
-                    _atomic_write(PANEL_DIR / f"{int(time.time() * 1000)}.json", {"text": text, "via": "ask", "at": _now()})
-                    threading.Thread(target=_deliver, args=(text,), daemon=True).start()
+        if path == "/desktop":
+            with _LOCK:
+                _STATE["stuck"] = None
+                _STATE["updated"] = _now()
+                _save_state()
+                _bump()
             self._json({"ok": True})
+            return
+        if path == "/ask":
+            text = (body.get("text") or "").strip()
+            if text:
+                _atomic_write(PANEL_DIR / f"{int(time.time() * 1000)}.json", {"text": text, "via": "ask", "at": _now()})
+                res = _say(_place()["key"], text)
+                self._json(res)
+            else:
+                self._json({"ok": True})
             return
         if path == "/panel-say":
             text = (body.get("text") or "").strip()
             if not text:
                 self._json({"ok": False, "error": "empty"}, 400)
                 return
-            _atomic_write(PANEL_DIR / f"{int(time.time() * 1000)}.json", {"text": text, "via": "panel", "at": _now()})
-            threading.Thread(target=_deliver, args=(text,), daemon=True).start()
+            key = self._place_key(body)
+            _atomic_write(PANEL_DIR / f"{int(time.time() * 1000)}.json", {"text": text, "via": "panel", "at": _now(), "key": key})
+            self._json(_say(key, text, files=body.get("files") or [], points=body.get("points") or []))
+            return
+        if path == "/stop":
+            key = body.get("key") or None
+            self._json(_stop(key))
+            return
+        if path in ("/ladder/next", "/ladder/sources", "/listen/ended", "/conversation/open"):
             self._json({"ok": True})
             return
         # the rest of Tako's brain is not here: say no politely instead of 404 HTML
         self._json({"ok": False, "error": "not implemented"}, 200)
 
 
+def _take_request():
+    """Oldest request file, moved to inflight. Returns the parsed dict or None."""
+    with _LOCK:
+        files = sorted(p for p in REQ_DIR.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+        if not files:
+            return None
+        src = files[0]
+        dst = INFLIGHT_DIR / src.name
+        try:
+            os.replace(src, dst)
+        except FileNotFoundError:
+            return None
+    try:
+        cmd = json.loads(dst.read_text("utf-8"))
+    except Exception:
+        dst.rename(INFLIGHT_DIR / (dst.name + ".bad"))
+        return None
+    if not isinstance(cmd, dict) or not cmd.get("id") or not cmd.get("command"):
+        dst.rename(INFLIGHT_DIR / (dst.name + ".bad"))
+        return None
+    return cmd
+
+
 def main() -> int:
-    args = sys.argv[1:]
-    token = secrets.token_hex(8)
+    global _TOKEN
+    _TOKEN = secrets.token_hex(16)
+    try:
+        TOKEN_FILE.write_text(_TOKEN, "utf-8")
+        os.chmod(TOKEN_FILE, 0o600)
+    except Exception:
+        pass
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
-    print(f"http://127.0.0.1:{port}/?t={token}", flush=True)
+    print(f"http://127.0.0.1:{port}/?t={_TOKEN}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
