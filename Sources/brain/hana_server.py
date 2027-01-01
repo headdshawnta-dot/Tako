@@ -36,6 +36,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import hanako_link
+
 BASE = Path(os.environ.get("TAKO_HOME") or (Path.home() / "Library/Application Support/Tako"))
 BRIDGE = BASE / "hana-bridge"
 REQ_DIR = BRIDGE / "requests"
@@ -46,6 +48,9 @@ STATE_FILE = BRIDGE / "state.json"
 
 for d in (REQ_DIR, INFLIGHT_DIR, RESULT_DIR, PANEL_DIR):
     d.mkdir(parents=True, exist_ok=True)
+
+DELIVERY_LOCK = threading.Lock()
+DELIVERY = {"state": "idle", "at": None, "error": None, "reply": None}
 
 _LOCK = threading.Lock()
 _STATE = {"stuck": None, "watching": False, "updated": None}
@@ -67,6 +72,29 @@ def _save_state() -> None:
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pinned_session():
+    try:
+        cfg = json.loads((BRIDGE / "config.json").read_text("utf-8"))
+        v = str(cfg.get("hanako_session_id") or "").strip()
+        return v or None
+    except Exception:
+        return None
+
+
+def _deliver(text: str) -> None:
+    """面板里留下的话交给 Hanako 的会话，一条一条来。"""
+    with DELIVERY_LOCK:
+        with _LOCK:
+            DELIVERY.update(state="sending", at=_now(), error=None, reply=None)
+        result = hanako_link.deliver(text, pinned=_pinned_session())
+        with _LOCK:
+            if result.get("ok"):
+                DELIVERY.update(state="done", at=_now(), error=None,
+                                reply=(result.get("reply") or "")[:2000])
+            else:
+                DELIVERY.update(state="failed", at=_now(), error=result.get("error") or "没送到", reply=None)
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -153,8 +181,17 @@ PANEL_HTML = r"""<!doctype html>
       w.textContent = s.stuck.app + (s.stuck.title ? ' · ' + s.stuck.title : '');
     } else { p.textContent = '等待'; w.textContent = '还没贴到窗口上'; }
   }
+  var seenDelivery = null;
+  function deliveryLine(d) {
+    var hint = document.getElementById('hint');
+    if (!d || !d.at || d.at === seenDelivery) return;
+    seenDelivery = d.at;
+    if (d.state === 'sending') hint.textContent = 'Hanako 正在回…';
+    else if (d.state === 'failed') hint.textContent = '没送到 Hanako：' + (d.error || '');
+    else if (d.state === 'done') hint.textContent = d.reply ? 'Hanako：' + String(d.reply).slice(0, 200) : 'Hanako 回完了。';
+  }
   async function tick() {
-    try { const r = await fetch('state'); stateText(await r.json()); } catch (e) {}
+    try { const s = await (await fetch('state')).json(); stateText(s); deliveryLine(s.delivery); } catch (e) {}
     tellRegion();
     setTimeout(tick, 1500);
   }
@@ -167,7 +204,7 @@ PANEL_HTML = r"""<!doctype html>
     try {
       const r = await fetch('panel-say', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                           body: JSON.stringify({text})});
-      if (r.ok) { hint.textContent = '留下了，Hanako 下一次醒来会看到。'; el.value = ''; }
+      if (r.ok) { hint.textContent = '已交给 Hanako。'; el.value = ''; }
       else { hint.textContent = '没送出去，再试一次。'; }
     } catch (e) { hint.textContent = '没送出去，再试一次。'; }
   };
@@ -218,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/state":
             with _LOCK:
                 snap = dict(_STATE)
+                snap["delivery"] = dict(DELIVERY)
             snap["pending"] = len([p for p in REQ_DIR.iterdir() if p.suffix == ".json"])
             self._json(snap)
             return
@@ -269,6 +307,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = (body.get("text") or "").strip()
                 if text:
                     _atomic_write(PANEL_DIR / f"{int(time.time() * 1000)}.json", {"text": text, "via": "ask", "at": _now()})
+                    threading.Thread(target=_deliver, args=(text,), daemon=True).start()
             self._json({"ok": True})
             return
         if path == "/panel-say":
@@ -277,6 +316,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "empty"}, 400)
                 return
             _atomic_write(PANEL_DIR / f"{int(time.time() * 1000)}.json", {"text": text, "via": "panel", "at": _now()})
+            threading.Thread(target=_deliver, args=(text,), daemon=True).start()
             self._json({"ok": True})
             return
         # the rest of Tako's brain is not here: say no politely instead of 404 HTML
