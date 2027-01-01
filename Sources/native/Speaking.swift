@@ -33,7 +33,6 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private var analyzerSpeech: AnyObject?   // macOS 27: AnalyzerSpeech
     private var draft = ""
     /// The app that was in front when the typing bubble took the keyboard: it gets it back when the bubble ends, as after 添加文件
     ///.
@@ -170,7 +169,6 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         return nil
     }
     private func startAudio(_ current: Int) {
-        if #available(macOS 27.0, *) { startAnalyzer(current); return }
         guard let recognizer = onDeviceRecognizer() else {
             host.log("speech unavailable ondevice=0")
             fallback("这台 Mac 还不能在本机听写（系统设置 › 键盘 › 听写），打字跟我说吧。"); return
@@ -238,102 +236,6 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             host.goo.pop = max(host.goo.pop, 0.25)
         } catch { host.log("speech microphone failed"); fallback("麦克风用不了，打字跟我说吧。") }
     }
-    /// macOS 27: the same on-device speech stack the system's input-method dictation uses (SpeechAnalyzer).
-    @available(macOS 27.0, *)
-    private func startAnalyzer(_ current: Int) {
-        Task { @MainActor [weak self] in
-            guard let self, self.generation == current, self.session, self.listening else { return }
-            let supported = await SpeechTranscriber.supportedLocales.map(\.identifier)
-            let candidates = SpeechLocale.candidates(preferred: Locale.preferredLanguages, supported: supported)
-            var picked: (id: String, locale: Locale)?
-            for id in candidates {
-                if let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) {
-                    picked = (id, locale); break
-                }
-            }
-            guard let picked else {
-                self.host.log("speech analyzer unavailable")
-                self.fallback("这台 Mac 还不能在本机听写，打字跟我说吧。")
-                return
-            }
-            let transcriber = SpeechTranscriber(locale: picked.locale, preset: .progressiveTranscription)
-            do {
-                if let installation = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                    try await installation.downloadAndInstall()
-                }
-            } catch {
-                self.host.log("speech analyzer assets error")
-                self.fallback("本机听写的语言资源还没准备好，打字跟我说吧。")
-                return
-            }
-            guard self.generation == current, self.session, self.listening else { return }
-            do {
-                let converter = try await AnalyzerInputConverter.converter(compatibleWith: [transcriber])
-                let analyzer = SpeechAnalyzer(modules: [transcriber])
-                let (sequence, builder) = AsyncStream.makeStream(of: AnalyzerInput.self)
-                let speech = AnalyzerSpeech(localeID: picked.id, transcriber: transcriber, analyzer: analyzer,
-                                            converter: converter, sequence: sequence, builder: builder)
-                let engine = AVAudioEngine()
-                let input = engine.inputNode
-                let format = input.outputFormat(forBus: 0)
-                guard format.sampleRate > 0, format.channelCount > 0 else {
-                    self.host.log("speech microphone none"); self.fallback("麦克风用不了，打字跟我说吧。"); return
-                }
-                self.engine = engine
-                speech.onWords = { [weak self] words, _ in
-                    guard let self, self.generation == current, !words.isEmpty else { return }
-                    self.lastActivity = CACurrentMediaTime()
-                    self.heard.take(words, final: false, at: CACurrentMediaTime())
-                    self.hearing?.words = self.transcript
-                    self.refit()
-                }
-                speech.onEnd = { [weak self] in
-                    guard let self, self.generation == current else { return }
-                    if self.finishing { self.complete() }
-                }
-                speech.onError = { [weak self] line in
-                    guard let self, self.generation == current else { return }
-                    self.heard.error = line
-                    if self.finishing { self.complete() }
-                    else if self.session {
-                        self.draft = self.transcript
-                        self.fallback("本机听写出了点问题，打字跟我说吧。")
-                    }
-                }
-                var lastLevel = 0.0
-                let buffers = self.buffers
-                buffers.reset()
-                input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                    speech.feed(buffer)
-                    buffers.add()
-                    let now = CACurrentMediaTime()
-                    guard now - lastLevel > 0.05, let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-                    lastLevel = now
-                    var energy: Float = 0
-                    for i in 0..<Int(buffer.frameLength) { energy += samples[i] * samples[i] }
-                    let rms = sqrt(energy / Float(buffer.frameLength))
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.generation == current, self.listening, !self.finishing else { return }
-                        let (level, voice) = self.meter.hear(rms: rms)
-                        if voice { self.lastActivity = CACurrentMediaTime() }
-                        self.heard.voice(loud: voice, at: CACurrentMediaTime())
-                        self.heardLevel = max(self.heardLevel, level)
-                    }
-                }
-                self.tapInstalled = true
-                self.analyzerSpeech = speech
-                speech.begin()
-                engine.prepare(); try engine.start()
-                self.localeID = picked.id
-                self.heard.start(at: CACurrentMediaTime()); self.reporting = true
-                self.hearing?.phase = .listening; self.refit()
-                self.host.goo.pop = max(self.host.goo.pop, 0.25)
-            } catch {
-                self.host.log("speech analyzer failed")
-                self.fallback("本机听写启动失败，打字跟我说吧。")
-            }
-        }
-    }
     /// One line when a speaking ends, so a "no words while I spoke" can be told apart from the log: numbers and fixed words
     /// (`Heard.line`), never what was heard.
     private func report(_ end: String) {
@@ -344,8 +246,6 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
     private func stopAudio() {
         if let engine { engine.stop(); if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false } }
-        if #available(macOS 27.0, *), let speech = analyzerSpeech as? AnalyzerSpeech { speech.cancel() }
-        analyzerSpeech = nil
         request?.endAudio(); task?.cancel(); task = nil; request = nil; engine = nil; recognizer = nil
     }
     private func finish() {
@@ -353,7 +253,7 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         finishing = true
         engine?.stop()
         if tapInstalled { engine?.inputNode.removeTap(onBus: 0); tapInstalled = false }
-        if #available(macOS 27.0, *), let speech = analyzerSpeech as? AnalyzerSpeech { speech.end() } else { request?.endAudio() }
+        request?.endAudio()
         hearing?.phase = .heard; refit()
         let current = generation
         // Words already in the bubble: the last of them is a moment away. None yet: this recognizer keeps them for the end,
