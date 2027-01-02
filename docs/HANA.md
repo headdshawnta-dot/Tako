@@ -29,7 +29,7 @@ HanaAgent 自身不改：会话记录、长期记忆、`automation`、`notify` �
   `session_user_message` 的 `clientMessageId`→`streamId`、收 `text_delta` 到 `stream_turn_end`，
   同一连接上 `interject`（流式中追加）与 `abort`（停止）。
 - `hana_chat.py`：`/current` 的聊天权威（微信顶部条、钉钉聊天名、looking / 确认 / 认不出、seq 防乱序）；
-  聊天键→会话；只在主人开口那一轮读消息（微信走 wechat_reader，要本机配了 wxexport；钉钉读屏上
+  聊天应用→会话（`wechat` / `dingtalk`，聊天名只作上下文，每个聊天各记各的已读游标）；只在主人开口那一轮读消息（微信走 wechat_reader，要本机配了 wxexport；钉钉读屏上
   可见的几条，内容指纹当游标，只在内存）。
 - `hana_files.py`：doc / ppt / pdf 转前几页图（Quick Look 或 pdftoppm，LibreOffice 转 PDF）；>400KB 的图
   压成 1600px JPEG。
@@ -61,14 +61,17 @@ HanaAgent 的会话记录在 `~/.hanako-cn/studios/<studio>/agents/hanako/sessio
 ## 一段对话怎么走
 
 - 地点键：贴住窗口 `window:<bundle>:<id>`；认不出或没 id 的窗口 `window:temp:<bundle>:<hex>`；
-  桌面 `desktop`；聊天 `wechat:<username | title:…>`、`dingtalk:<名字>`。认不出的地点用临时键，
-  绝不并进上一段。
+  桌面 `desktop`；聊天应用一条会话 `wechat`、`dingtalk`（和谁聊、哪天聊都一样，没确认或认不出哪段
+  聊天也归它）。哪段聊天（名字、最近消息）只在当轮的话里，不进键。
 - 每个键对应一条 HanaAgent 会话（`sessions.json`）；第一次用到这个地点就 `POST /api/sessions/new`
-  建一条（Hanako 的 agentId）。
+  建一条（Hanako 的 agentId）。映射的 sessionId 不在 `GET /api/sessions` 的活跃列表里了（主人手动归档或
+  删掉）→ 下次用到时新建一条并换掉映射；不按时间过期，也不自动归档。启动时把按聊天的旧键（`wechat:<…>`、
+  `title:…`、`window:<微信/钉钉>:<…>`、`dingtalk:<名字>`）合并成 `wechat` / `dingtalk`，取 lastUsed 最新的
+  一条接着用，其余旧键删掉（幂等）。
 - 主人说话（面板 `/panel-say`，或右 ⌥ 说话/气泡 `/ask`）→ `_say(key, text, files, points)` → 拼一段
   「（Tako 传话…）」＋窗口文字/元素/截图附件＋圈点＋文件＋主人说 → `hanako_link.run_turn`（WS `prompt`）
   → 流式回复写进 `/state`，面板从 `/state?after=` 拿；历史用 `/history`。
-- 同一地点正在回话时又说话 → `interject` 并进这一轮；`/stop` → `abort`。
+- 同一地点正在回话时又说话 → `interject` 并进这一轮（聊天应用里换了聊天的话，这句带上现在这段聊天和它最近的消息）；`/stop` → `abort`。
 - 面板页：`GET /?t=<token>`；抬头显示贴住的窗口 / 「正在看…」/ 聊天名 / 没认出哪段聊天。
 
 ## 工具（Hana v2 App「tako」）

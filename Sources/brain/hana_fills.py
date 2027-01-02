@@ -403,8 +403,12 @@ def fill_input(args, native_call, hint="", ctx=None):
     field = str(args.get("field") or "").strip() or None
     window = _window_arg(args, hint)
     place = ctx.get("place") if isinstance(ctx.get("place"), dict) else {}
-    # only trust the place's chat when that place is the session asking (the owner may have moved on)
+    # only trust the place's chat when that place is the session asking (the owner may have moved on);
+    # a chat app keeps one session for the whole app, so the chat at the owner's first word is what to compare
     aligned = not ctx.get("placeKey") or ctx.get("placeKey") == place.get("key")
+    owner_chat = str(ctx.get("ownerChatId") or "")
+    if aligned and owner_chat and place.get("chatApp") and owner_chat != str(place.get("chatId") or ""):
+        aligned = False
     place_chat = str(place.get("chatName") or "") if aligned and place.get("chatApp") and place.get("kind") == "chat" else ""
 
     if chat:

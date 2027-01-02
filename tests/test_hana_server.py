@@ -111,6 +111,33 @@ def wait_turn(key, timeout=20):
     return turn
 
 
+def wait_word(key, text, timeout=20):
+    """The turn that carries these owner's words, once it ended (a place can have several turns in a row)."""
+    deadline = time.time() + timeout
+    turn = None
+    while time.time() < deadline:
+        snap = get("/state")
+        turn = (snap.get("turns") or {}).get(key)
+        if turn and text in str(turn.get("userText") or "") and turn.get("state") in ("done", "failed"):
+            break
+        time.sleep(0.1)
+    return turn
+
+
+def wait_session(key, old_session, timeout=20):
+    """The turn on a place after its mapped session was replaced."""
+    deadline = time.time() + timeout
+    turn = None
+    while time.time() < deadline:
+        snap = get("/state")
+        turn = (snap.get("turns") or {}).get(key)
+        if turn and turn.get("sessionId") and turn.get("sessionId") != old_session \
+                and turn.get("state") in ("done", "failed"):
+            break
+        time.sleep(0.1)
+    return turn
+
+
 def sessions():
     return json.loads((hana_server.BRIDGE / "sessions.json").read_text("utf-8"))["sessions"]
 
@@ -124,6 +151,7 @@ class HanaServerTest(unittest.TestCase):
         NATIVE_HANDLERS.clear()
         NATIVE_LOG.clear()
         post("/desktop", {})
+        hana_server._CHAT.seen.clear()   # what a chat has said stays in memory: each test starts with nothing handed over
 
     def seq(self):
         self.seq_n += 1
@@ -187,7 +215,7 @@ class HanaServerTest(unittest.TestCase):
         self.assertEqual(msg.get("images"), [{"mimeType": "image/jpeg", "data": "AAAA"}])
         # the place got a new Hanako session, kept in the table
         self.assertTrue(any(c.get("agentId") == "hanako" for c in FAKE.created))
-        self.assertEqual(sessions()[key]["sessionId"], "sess_made")
+        self.assertTrue(sessions()[key]["sessionId"].startswith("sess_made"), sessions()[key])
 
         hist = get("/history?key=" + urllib.parse.quote(key))
         self.assertTrue(hist.get("ok"))
@@ -196,14 +224,14 @@ class HanaServerTest(unittest.TestCase):
 
     # ---- batch 2: which chat is open ---------------------------------------
 
-    def test_wechat_looking_confirm_and_switching_never_reuses_the_chat_before(self):
+    def test_wechat_looks_then_reads_the_chat_and_keeps_one_conversation(self):
         post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "7", "documentKey": ""})
         place = get("/state")["place"]
         self.assertTrue(place.get("chatApp"))
         self.assertEqual(place["kind"], "chat_unknown")
         self.assertTrue(place["looking"])
         self.assertEqual(place["chat"], "")
-        self.assertTrue(place["key"].startswith("window:%s:7:" % WECHAT), place)
+        self.assertEqual(place["key"], "wechat", place)  # one conversation for the whole app, even before a chat is read
 
         reply = post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
         self.assertTrue(reply.get("ok"))
@@ -216,95 +244,103 @@ class HanaServerTest(unittest.TestCase):
         self.assertFalse(reply.get("looking"))
         self.assertEqual(reply.get("chat"), "张三")
         place = get("/state")["place"]
-        first_key = place["key"]
-        self.assertTrue(first_key.startswith("title:visible:"), place)
+        self.assertEqual(place["key"], "wechat", place)
         self.assertEqual(place["kind"], "chat")
         self.assertEqual(place["chatName"], "张三")
         self.assertTrue(place["chatUnreadable"])
 
-        # a scroll redraws the same title without a click: same conversation
+        # a scroll redraws the same title without a click: same chat, same conversation
         post("/current", {"titles": ["张三"], "settled": True, "windowID": "7", "seq": self.seq()})
-        self.assertEqual(get("/state")["place"]["key"], first_key)
+        self.assertEqual(get("/state")["place"]["key"], "wechat")
+        self.assertEqual(get("/state")["place"]["chatName"], "张三")
 
-        # a click: unconfirmed, so the place is a temporary key, never the chat before
+        # a click: unconfirmed until a name is read again; still the app's conversation, never the chat before
         reply = post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
         self.assertTrue(reply.get("looking"))
         self.assertEqual(reply.get("chat"), "")
         place = get("/state")["place"]
-        temp_key = place["key"]
-        self.assertNotEqual(temp_key, first_key)
-        self.assertTrue(temp_key.startswith("window:%s:7:" % WECHAT), place)
+        self.assertEqual(place["key"], "wechat", place)
         self.assertEqual(place["kind"], "chat_unknown")
         self.assertEqual(place["chat"], "")
 
-        # the same chat, clicked again: the same conversation, not a new one
+        # the same chat, clicked again: the same conversation, the name read again
         reply = post("/current", {"titles": ["张三"], "settled": True, "windowID": "7", "seq": self.seq()})
         self.assertEqual(reply.get("chat"), "张三")
-        self.assertEqual(get("/state")["place"]["key"], first_key)
+        self.assertEqual(get("/state")["place"]["chatName"], "张三")
 
-        # then a click and a read that names another chat: a conversation of its own
+        # then a click and a read that names another chat: the same app conversation, the chat in the prompt changes
         post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
         reply = post("/current", {"titles": ["李四"], "settled": True, "windowID": "7", "seq": self.seq()})
         self.assertEqual(reply.get("chat"), "李四")
-        second_key = get("/state")["place"]["key"]
-        self.assertTrue(second_key.startswith("title:visible:"))
-        self.assertNotIn(second_key, (first_key, temp_key))
+        self.assertEqual(get("/state")["place"]["key"], "wechat")
+        self.assertEqual(get("/state")["place"]["chatName"], "李四")
 
-    def test_unconfirmed_talk_is_not_filed_under_the_chat_before(self):
+    def test_unconfirmed_talk_says_the_chat_is_not_known_and_keeps_the_conversation(self):
         NATIVE_HANDLERS["look"] = lambda cmd: {"ok": True, "app": "微信", "title": ""}
         post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "41", "documentKey": ""})
         post("/current", {"titles": ["甲"], "settled": True, "windowID": "41", "seq": self.seq()})
-        key_a = get("/state")["place"]["key"]
+        self.assertEqual(get("/state")["place"]["key"], "wechat")
         self.assertTrue(self.say("第一段的话").get("ok"))
-        self.assertEqual(wait_turn(key_a).get("state"), "done")
-        self.assertIn(key_a, sessions())
+        first = wait_word("wechat", "第一段的话")
+        self.assertEqual(first.get("state"), "done")
+        sid = sessions()["wechat"]["sessionId"]
+        self.assertEqual(first.get("sessionId"), sid)
+        first_prompt = FAKE.seen[-1].get("text")
+        self.assertIn("贴在微信的聊天窗口上：甲", first_prompt)
 
-        # the owner clicks; nothing says which chat yet, and the owner speaks
+        # the owner clicks; nothing says which chat yet, and the owner speaks: no chat is assumed, same conversation
         post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
-        key_temp = get("/state")["place"]["key"]
+        self.assertEqual(get("/state")["place"]["key"], "wechat")
         self.assertEqual(get("/state")["place"]["kind"], "chat_unknown")
-        self.assertNotEqual(key_temp, key_a)
         self.assertTrue(self.say("还没确认的话").get("ok"))
-        self.assertEqual(wait_turn(key_temp).get("state"), "done")
-        self.assertIn(key_temp, sessions())
+        second = wait_word("wechat", "还没确认的话")
+        self.assertEqual(second.get("state"), "done")
+        self.assertEqual(second.get("sessionId"), sid)
+        unconfirmed = FAKE.seen[-1].get("text")
+        self.assertIn("没认出是哪段聊天", unconfirmed)
+        self.assertNotIn("甲", unconfirmed)
 
         post("/current", {"titles": ["乙"], "settled": True, "windowID": "41", "seq": self.seq()})
-        key_b = get("/state")["place"]["key"]
-        self.assertNotIn(key_b, (key_a, key_temp))
+        self.assertEqual(get("/state")["place"]["key"], "wechat")
         self.assertTrue(self.say("第二段的话").get("ok"))
-        self.assertEqual(wait_turn(key_b).get("state"), "done")
-        self.assertIn(key_b, sessions())
+        third = wait_word("wechat", "第二段的话")
+        self.assertEqual(third.get("state"), "done")
+        self.assertEqual(third.get("sessionId"), sid)
         prompt = FAKE.seen[-1].get("text")
         self.assertIn("第二段的话", prompt)
+        self.assertIn("贴在微信的聊天窗口上：乙", prompt)
         self.assertNotIn("第一段", prompt)
 
     def test_dingtalk_chat_follows_the_name_accessibility_reads(self):
         post("/stuck", {"app": "钉钉", "bundle": DINGTALK, "title": "", "id": "9", "documentKey": ""})
         place = get("/state")["place"]
-        self.assertEqual(place["key"], "window:%s:9" % DINGTALK)
+        self.assertEqual(place["key"], "dingtalk")
         self.assertTrue(place["looking"])
 
         reply = post("/current", {"bundle": DINGTALK, "chat": "项目组", "seq": self.seq()})
         self.assertEqual(reply.get("chat"), "项目组")
         self.assertFalse(reply.get("looking"))
-        self.assertEqual(get("/state")["place"]["key"], "dingtalk:项目组")
+        place = get("/state")["place"]
+        self.assertEqual(place["key"], "dingtalk")
+        self.assertEqual(place["chatName"], "项目组")
 
-        # a click: unknown until a name is read again
+        # a click: unknown until a name is read again, still the app's own conversation
         reply = post("/current", {"looking": True, "bundle": DINGTALK, "selection": False, "seq": self.seq()})
         self.assertTrue(reply.get("looking"))
-        self.assertEqual(get("/state")["place"]["key"], "window:%s:9" % DINGTALK)
+        self.assertEqual(get("/state")["place"]["key"], "dingtalk")
         self.assertEqual(get("/state")["place"]["kind"], "chat_unknown")
 
-        # the same chat name is the same conversation
+        # the same chat name again: the chat reads back
         post("/current", {"bundle": DINGTALK, "chat": "项目组", "seq": self.seq()})
-        self.assertEqual(get("/state")["place"]["key"], "dingtalk:项目组")
+        self.assertEqual(get("/state")["place"]["chatName"], "项目组")
 
         # another chat, and a late read that must not override it
         stale = self.seq()
         post("/current", {"bundle": DINGTALK, "chat": "另一个群", "seq": self.seq()})
-        self.assertEqual(get("/state")["place"]["key"], "dingtalk:另一个群")
+        self.assertEqual(get("/state")["place"]["chatName"], "另一个群")
+        self.assertEqual(get("/state")["place"]["key"], "dingtalk")
         post("/current", {"bundle": DINGTALK, "chat": "项目组", "seq": stale})
-        self.assertEqual(get("/state")["place"]["key"], "dingtalk:另一个群")
+        self.assertEqual(get("/state")["place"]["chatName"], "另一个群")
 
     def test_chat_that_never_reads_back_is_unknown_not_the_chat_before(self):
         old = hana_chat.LOOKING_SECONDS
@@ -313,13 +349,14 @@ class HanaServerTest(unittest.TestCase):
             post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "71", "documentKey": ""})
             post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
             temp = get("/state")["place"]["key"]
+            self.assertEqual(temp, "wechat")
             time.sleep(0.6)
             place = get("/state")["place"]
             self.assertFalse(place["looking"], place)
             self.assertTrue(place["unknown"], place)
             self.assertEqual(place["chat"], "")
             self.assertEqual(place["kind"], "chat_unknown")
-            self.assertEqual(place["key"], temp)
+            self.assertEqual(place["key"], "wechat")
         finally:
             hana_chat.LOOKING_SECONDS = old
             post("/desktop", {})
@@ -339,7 +376,8 @@ class HanaServerTest(unittest.TestCase):
     def test_dingtalk_messages_read_only_on_a_speaking_turn_and_fed_once(self):
         post("/stuck", {"app": "钉钉", "bundle": DINGTALK, "title": "", "id": "19", "documentKey": ""})
         post("/current", {"bundle": DINGTALK, "chat": "项目群", "seq": self.seq()})
-        self.assertEqual(get("/state")["place"]["key"], "dingtalk:项目群")
+        self.assertEqual(get("/state")["place"]["key"], "dingtalk")
+        self.assertEqual(get("/state")["place"]["chatName"], "项目群")
 
         def look(cmd):
             return {"ok": True, "app": "钉钉", "title": "项目群"}
@@ -359,7 +397,7 @@ class HanaServerTest(unittest.TestCase):
         self.assertEqual([c for c in NATIVE_LOG if c.get("command") == "chatMessages"], [])
 
         self.assertTrue(self.say("现在说什么了").get("ok"))
-        turn = wait_turn("dingtalk:项目群")
+        turn = wait_word("dingtalk", "现在说什么了")
         self.assertEqual(turn.get("state"), "done", turn)
         first_prompt = FAKE.seen[-1].get("text")
         self.assertIn("第一条消息内容", first_prompt)
@@ -407,18 +445,20 @@ class HanaServerTest(unittest.TestCase):
         try:
             post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "31", "documentKey": ""})
             post("/current", {"titles": ["张三"], "settled": True, "windowID": "31", "seq": self.seq()})
-            self.assertEqual(get("/state")["place"]["key"], "wechat:wxid_zhang")
+            self.assertEqual(get("/state")["place"]["key"], "wechat")
             self.assertEqual(fake.reads, [])  # nothing is read while the owner is not speaking there
 
             self.assertTrue(self.say("看看微信").get("ok"))
-            turn = wait_turn("wechat:wxid_zhang")
+            turn = wait_word("wechat", "看看微信")
             self.assertEqual(turn.get("state"), "done", turn)
-            prompt = FAKE.seen[-1].get("text")
+            prompt = self.wait_prompt("看看微信").get("text")
             self.assertIn("微信里的一句", prompt)
             self.assertIn("我回的一句", prompt)
             self.assertEqual(fake.reads, [("wxid_zhang", 0, hana_chat.CONTEXT_MESSAGES)])
 
             self.assertTrue(self.say("新的呢").get("ok"))
+            second = wait_word("wechat", "新的呢")
+            self.assertEqual(second.get("state"), "done", second)
             deadline = time.time() + 20
             while time.time() < deadline:
                 if len(fake.reads) >= 2:
@@ -437,15 +477,145 @@ class HanaServerTest(unittest.TestCase):
             post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "33", "documentKey": ""})
             post("/current", {"titles": ["张三"], "settled": True, "windowID": "33", "seq": self.seq()})
             key = get("/state")["place"]["key"]
-            self.assertTrue(key.startswith("title:visible:"))
+            self.assertEqual(key, "wechat")
             self.assertTrue(self.say("说了啥").get("ok"))
-            turn = wait_turn(key)
+            turn = wait_word("wechat", "说了啥")
             self.assertEqual(turn.get("state"), "done", turn)
-            prompt = FAKE.seen[-1].get("text")
+            prompt = self.wait_prompt("说了啥").get("text")
             self.assertIn("这段聊天的消息没读到", prompt)
         finally:
             hana_server._CHAT.wechat = old
             post("/desktop", {})
+
+    # ---- batch 5: one conversation per chat app ------------------------------
+
+    def test_two_wechat_chats_share_one_conversation_and_each_word_carries_its_chat(self):
+        class FakeWeChat:
+            available = True
+            why = ""
+            names = {"wxid_zhang": "张三", "wxid_li": "李四"}
+            sessions = {"wxid_zhang": 100, "wxid_li": 90}
+            unnamed_groups = []
+            sizes = {}
+
+            def refresh(self):
+                pass
+
+            def read(self, username, after_id, limit):
+                said = {"wxid_zhang": "给张三的话", "wxid_li": "给李四的话"}[username]
+                return [{"id": 1, "time": "10:01", "is_me": False, "who": "", "text": said}] if after_id < 1 else []
+
+        old = hana_server._CHAT.wechat
+        hana_server._CHAT.wechat = FakeWeChat()
+        NATIVE_HANDLERS["look"] = lambda cmd: {"ok": True, "app": "微信", "title": "张三"}
+        try:
+            post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "37", "documentKey": ""})
+            post("/current", {"titles": ["张三"], "settled": True, "windowID": "37", "seq": self.seq()})
+            self.assertEqual(get("/state")["place"]["key"], "wechat")
+            self.assertTrue(self.say("跟张三说").get("ok"))
+            first = wait_word("wechat", "跟张三说")
+            self.assertEqual(first.get("state"), "done")
+            sid = sessions()["wechat"]["sessionId"]
+            self.assertEqual(first.get("sessionId"), sid)
+            prompt = FAKE.seen[-1].get("text")
+            self.assertIn("贴在微信的聊天窗口上：张三", prompt)
+            self.assertIn("给张三的话", prompt)
+
+            # another chat: still the same wechat conversation; the prompt now names 李四 and reads 李四's messages
+            post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
+            post("/current", {"titles": ["李四"], "settled": True, "windowID": "37", "seq": self.seq()})
+            self.assertEqual(get("/state")["place"]["key"], "wechat")
+            self.assertTrue(self.say("换李四了").get("ok"))
+            second = wait_word("wechat", "换李四了")
+            self.assertEqual(second.get("state"), "done")
+            self.assertEqual(second.get("sessionId"), sid)
+            prompt = FAKE.seen[-1].get("text")
+            self.assertIn("贴在微信的聊天窗口上：李四", prompt)
+            self.assertIn("给李四的话", prompt)
+            self.assertNotIn("给张三的话", prompt)
+            self.assertEqual([k for k in sessions() if k.startswith("wechat") or k.startswith("title:")], ["wechat"])
+            self.assertEqual(sessions()["wechat"]["sessionId"], sid)
+        finally:
+            hana_server._CHAT.wechat = old
+            post("/desktop", {})
+
+    def test_an_archived_session_is_replaced_on_the_next_word(self):
+        post("/stuck", {"app": "微信", "bundle": WECHAT, "title": "", "id": "93", "documentKey": ""})
+        post("/current", {"titles": ["张三"], "settled": True, "windowID": "93", "seq": self.seq()})
+        self.assertTrue(self.say("归档前").get("ok"))
+        before = wait_word("wechat", "归档前")
+        self.assertEqual(before.get("state"), "done", before)
+        old_sid = sessions()["wechat"]["sessionId"]
+        self.assertEqual(before.get("sessionId"), old_sid)
+
+        # the owner archives it in HanaAgent: it leaves the active list of GET /api/sessions
+        FAKE.archived.add(old_sid)
+        self.assertTrue(self.say("归档后").get("ok"))
+        after = wait_session("wechat", old_sid)
+        self.assertEqual(after.get("state"), "done", after)
+        new_sid = sessions()["wechat"]["sessionId"]
+        self.assertNotEqual(new_sid, old_sid)
+        self.assertEqual(after.get("sessionId"), new_sid)
+        self.assertEqual(FAKE.seen[-1].get("sessionId"), new_sid)
+        self.assertEqual(FAKE.seen[-1].get("sessionPath"), sessions()["wechat"]["sessionPath"])
+
+    def test_old_per_chat_keys_fold_into_one_conversation_per_app(self):
+        with hana_server._LOCK:
+            table = hana_server._SESSIONS["sessions"]
+            backup = dict(table)
+            table.clear()
+            table.update({
+                "wechat:wxid_zhang": {"sessionId": "sess_a", "sessionPath": "/p/a.jsonl", "created": "1", "lastUsed": "2027-01-01 10:00:00"},
+                "title:visible:88be": {"sessionId": "sess_b", "sessionPath": "/p/b.jsonl", "created": "1", "lastUsed": "2027-01-02 09:00:00"},
+                "window:%s:7:abc" % WECHAT: {"sessionId": "sess_c", "sessionPath": "/p/c.jsonl", "created": "1", "lastUsed": "2027-01-01 12:00:00"},
+                "dingtalk:项目组": {"sessionId": "sess_d", "sessionPath": "/p/d.jsonl", "created": "1", "lastUsed": "2027-01-01 11:00:00"},
+                "window:%s:9" % DINGTALK: {"sessionId": "sess_e", "sessionPath": "/p/e.jsonl", "created": "1", "lastUsed": "2027-01-01 08:00:00"},
+                "desktop": {"sessionId": "sess_k", "sessionPath": "/p/k.jsonl", "created": "1", "lastUsed": "2027-01-01 08:00:00"},
+                "window:com.apple.Safari:42": {"sessionId": "sess_s", "sessionPath": "/p/s.jsonl", "created": "1", "lastUsed": "2027-01-01 08:00:00"},
+            })
+        try:
+            self.assertTrue(hana_server._merge_chat_sessions())
+            got = sessions()
+            self.assertEqual(got["wechat"]["sessionId"], "sess_b")   # the one used last of the old wechat keys
+            self.assertEqual(got["dingtalk"]["sessionId"], "sess_d")
+            self.assertEqual(set(got), {"wechat", "dingtalk", "desktop", "window:com.apple.Safari:42"})
+            self.assertFalse(hana_server._merge_chat_sessions())   # once folded, it stays folded
+        finally:
+            with hana_server._LOCK:
+                hana_server._SESSIONS["sessions"].clear()
+                hana_server._SESSIONS["sessions"].update(backup)
+                hana_server._save_sessions()
+
+    def test_a_session_list_that_cannot_be_read_keeps_the_mapping(self):
+        from unittest.mock import patch
+        with hana_server._LOCK:
+            table = hana_server._SESSIONS["sessions"]
+            backup = dict(table)
+            table["desktop"] = {"sessionId": "sess_keep", "sessionPath": "/p/keep.jsonl", "created": "1", "lastUsed": "1"}
+        created_before = len(FAKE.created)
+        try:
+            with patch.object(hana_server.hanako_link, "list_sessions", side_effect=hana_server.hanako_link.LinkError("down")):
+                entry = hana_server._session_for("desktop")
+            self.assertEqual(entry["sessionId"], "sess_keep")
+            self.assertEqual(len(FAKE.created), created_before)
+        finally:
+            with hana_server._LOCK:
+                hana_server._SESSIONS["sessions"].clear()
+                hana_server._SESSIONS["sessions"].update(backup)
+                hana_server._save_sessions()
+
+    def test_second_words_in_another_chat_carry_that_chat_and_its_messages(self):
+        from unittest.mock import patch
+        place = {"key": "wechat", "app": "微信", "chatApp": True, "kind": "chat", "chatName": "李四",
+                 "chatId": "wxid_li", "chatKind": "wechat"}
+        with patch.object(hana_server._CHAT, "chat_lines", return_value=("[10:01] 李四: 在吗", None)):
+            extra = hana_server._another_word_extra("wxid_zhang", place)
+        self.assertIn("贴在微信的聊天窗口上：李四", extra)
+        self.assertIn("在吗", extra)
+        self.assertEqual(hana_server._another_word_extra("wxid_li", place), "")   # same chat: as before
+        unknown = {"key": "wechat", "chatApp": True, "kind": "chat_unknown", "chatName": "", "chatId": ""}
+        self.assertIn("没认出是哪段聊天", hana_server._another_word_extra("wxid_zhang", unknown))
+        self.assertEqual(hana_server._chat_now_line({"key": "desktop"}), "")
 
     # ---- batch 2: files as pictures, big pictures smaller --------------------
 

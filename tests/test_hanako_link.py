@@ -72,6 +72,8 @@ class FakeHanaAgent:
         self.port = self.sock.getsockname()[1]
         self.seen = []
         self.created = []
+        self.made = []
+        self.archived = set()
         self.mode = "ok"
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -111,13 +113,15 @@ class FakeHanaAgent:
             if target.startswith("/api/sessions/new"):
                 payload = json.loads(rest.decode("utf-8") or "{}")
                 self.created.append(payload)
-                body = json.dumps({"ok": True, "sessionId": "sess_made", "path": "/x/agents/hanako/sessions/made.jsonl",
+                made = self._make_session(payload)
+                body = json.dumps({"ok": True, "sessionId": made["sessionId"], "path": made["path"],
                                    "agentId": payload.get("agentId")}).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
                              + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
                 return
             if target.startswith("/api/sessions"):
-                body = json.dumps(SESSIONS).encode()
+                listed = [s for s in SESSIONS + self.made if s["sessionId"] not in self.archived]
+                body = json.dumps(listed).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
                              + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
                 return
@@ -161,6 +165,15 @@ class FakeHanaAgent:
                 conn.close()
             except Exception:
                 pass
+
+    def _make_session(self, payload):
+        """A new session of its own: it shows in GET /api/sessions until the test archives it."""
+        n = len(self.made) + 1
+        tag = "sess_made" if n == 1 else "sess_made%d" % n
+        item = {"sessionId": tag, "path": "/x/agents/hanako/sessions/%s.jsonl" % (tag if n > 1 else "made"),
+                "agentId": payload.get("agentId") or "hanako", "modified": "2026-12-31T09:00:00Z"}
+        self.made.append(item)
+        return item
 
     def close(self):
         self.sock.close()

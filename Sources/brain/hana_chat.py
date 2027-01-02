@@ -3,16 +3,19 @@
 The native app posts what it reads to /current: WeChat's top strip (titles read
 locally from a picture), or the chat name DingTalk exposes through Accessibility.
 One answer for both: `looking` says a click or the app coming forward may have
-changed the chat, then a read says which one it is. Until it is confirmed, a
-chat app window is an unknown place with a temporary key of its own: what the
-owner says there is never filed under the chat before.
+changed the chat, then a read says which one it is. A chat app keeps one
+conversation for the whole app (`wechat`, `dingtalk`): which chat is open is
+carried in the turn's context, never in the place key. Until it is confirmed,
+the chat is unknown: what the owner says there goes to the app's conversation
+and is never filed under the chat before.
 
 Same rules as the original brain's chats.py, kept small on purpose: a title is
 matched to WeChat's name list (exact, then one OCR slip off); a room nobody
 named is matched by its members and head count; a chat known only by its title
 cannot be read; a visibility-only title (no message reader set up) belongs to
 this one selection. Messages are read only when the owner speaks there, and
-what the thread has already been given is remembered in memory, never on disk.
+what the thread has already been given is remembered per chat in memory, never
+on disk.
 """
 
 from __future__ import annotations
@@ -490,11 +493,21 @@ class ChatFollow:
         kind, cid = chat.get("kind"), str(chat.get("id") or "")
         if chat.get("unknown") or kind == "window":
             return cid or "window:unknown"
-        if kind == "dingtalk":
-            return "dingtalk:" + normalized(chat.get("name") or "")
-        if kind == "wechat":
-            return cid if cid.startswith("title:") else "wechat:" + cid
+        if kind in ("wechat", "dingtalk"):
+            # One conversation per chat app: who the chat is with shapes the context, never the place key.
+            return kind
         return cid or "window:unknown"
+
+    @staticmethod
+    def _chat_seen_key(place):
+        """What the thread has been given is remembered per chat, though a chat app keeps one conversation."""
+        kind = place.get("chatKind")
+        if kind == "dingtalk":
+            return "dingtalk:" + normalized(place.get("chatName") or "")
+        if kind == "wechat":
+            cid = str(place.get("chatId") or "")
+            return cid if cid.startswith("title:") else "wechat:" + cid
+        return str(place.get("key") or "")
 
     def place(self):
         """The place this chat-app window is now, or None when the goo is not stuck to a chat app. None is the chat unconfirmed/unknown."""
@@ -508,8 +521,8 @@ class ChatFollow:
             chat = self.chat or {}
             unknown = (not chat) or bool(chat.get("unknown"))
             if looking or unknown:
-                # Unconfirmed: a temporary key of its own. What the panel shows while a click is read stays the name before.
-                key = self.unknown_key or ("window:%s:%s" % (bundle, wid))
+                # Unconfirmed: still the chat app's own conversation. What the panel shows while a click is read stays the name before.
+                key = chat_app(bundle) or self.unknown_key or ("window:%s:%s" % (bundle, wid))
                 return {"key": key, "app": app, "title": title, "window": wid, "chatApp": True,
                         "kind": "chat_unknown", "chat": "", "shown": self.shown if looking else "",
                         "looking": looking, "lookingMs": elapsed_ms, "unknown": unknown}
@@ -549,7 +562,7 @@ class ChatFollow:
         src = self.wechat
         if src is None or not getattr(src, "available", False):
             return "", getattr(src, "why", "") or "微信读取没接上"
-        key = str(place.get("key") or "")
+        key = self._chat_seen_key(place)
         username = str(place.get("chatId") or "")
         with self.lock:
             after = int(self.seen.get(key) or 0)
@@ -594,7 +607,7 @@ class ChatFollow:
         if not rows:
             return "", None
         marks = [row["id"] for row in rows]
-        key = str(place.get("key") or "")
+        key = self._chat_seen_key(place)
         with self.lock:
             after = self.seen.get(key)
             self.seen[key] = marks[-1]
