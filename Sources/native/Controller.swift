@@ -124,6 +124,8 @@ final class Controller: NSObject, NSApplicationDelegate {
     var filePermissionExplained = false
     var desktopPanel: Bool { panelPlace == .floating }
     lazy var attention = Attention(self)
+    var autoFollow = AutoFollow()                 // following the owner's window by itself (AutoFollow.swift)
+    var autoFollowTimer: DispatchSourceTimer?, autoFollowAsleep = false
     lazy var entrusted = Entrusted(self)
     lazy var speaking = Speaking(self)
     lazy var teaching = Teaching(self)
@@ -268,6 +270,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         scan()
         startGoo()
         attention.start()
+        startAutoFollow()
 
         let link = gooView.displayLink(target: self, selector: #selector(frame(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
@@ -822,10 +825,30 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     @objc func attachFrontWindow() {
-        let pid = lastApp?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard let win = openWindows().first(where: { $0.pid == pid && $0.frame.width > 300 && $0.frame.height > 200 }) else { goo.fumble(); return }
+        guard let win = frontWindowForAttach() else { goo.fumble(); return }
+        attachNow(win)
+    }
+
+    /// The window in front that an ordinary window is: the one the Dock line and the `stickTo` command mean by 'now'.
+    /// Another app's window while it is in front, else the last one that was (Tako itself sits in front of the Dock menu).
+    func frontWindowForAttach() -> Win? {
+        let mine = ProcessInfo.processInfo.processIdentifier
+        var pids: [pid_t] = []
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != mine { pids.append(front) }
+        if let last = lastApp?.processIdentifier, last != mine, !pids.contains(last) { pids.append(last) }
+        for pid in pids {
+            if let win = openWindows().first(where: { $0.pid == pid && $0.frame.width > 300 && $0.frame.height > 200 }) { return win }
+        }
+        return nil
+    }
+
+    /// Onto `win` now, by the owner's own doing (the Dock line, the shortcut, the `stickTo` command): out of hiding if it was,
+    /// the panel raised with it. Resuming auto-follow follows from `Goo.stick` not being the automatic one.
+    func attachNow(_ win: Win) {
         if attention.hidden { attention.setQuiet(hidden: false) }
-        goo.dockDestination = nil; goo.stick(to: win.frame.maxX, window: win.id); gooPanel.orderFrontRegardless()
+        goo.dockDestination = nil
+        goo.stick(to: win.frame.maxX, window: win.id)
+        gooPanel.orderFrontRegardless()
     }
 
     @objc func toggleTeaching() { teaching.toggle() }
@@ -844,5 +867,61 @@ final class Controller: NSObject, NSApplicationDelegate {
         moveBackNow()
         homeX = nil   // Back, or left where the owner put it: nothing for the next start to put right.
         recordMoved()
+    }
+}
+
+// MARK: following the owner's window by itself (AutoFollow.swift)
+
+extension Controller {
+    /// `stickTo` on the native command queue: the window named (id, app or title), or none at all for the one in front now.
+    /// The owner's own intent, like the Dock line: takes it out of hiding, raises its panel, resumes auto-follow.
+    @MainActor
+    func stickToRequested(_ spec: String?) async -> [String: Any] {
+        let wanted = (spec ?? "").trimmingCharacters(in: .whitespaces)
+        var win: Win?
+        if wanted.isEmpty { win = frontWindowForAttach() }
+        else if let id = Int(wanted) { win = openWindows(anywhere: true).first { $0.id == id } }
+        else { win = await resolve(wanted) }
+        guard let win else { return ["ok": false, "error": wanted.isEmpty ? "前台没有可贴的窗口" : "没找到窗口“\(wanted)”"] }
+        attachNow(win)
+        return ["ok": true, "id": win.id, "app": win.app, "title": win.title]
+    }
+
+    /// Auto-follow's clock and switch: one look a second, and truly away when the display sleeps or the screen is locked.
+    /// Those two only: never `attention.away`, two minutes without input while the owner may just be reading this window.
+    func startAutoFollow() {
+        guard !selfTest else { return }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.autoFollowAsleep = true }
+        workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.autoFollowAsleep = false }
+        let system = DistributedNotificationCenter.default()
+        system.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.autoFollowAsleep = true }
+        system.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.autoFollowAsleep = false }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in self?.autoFollowLook() }
+        timer.resume()
+        autoFollowTimer = timer
+    }
+
+    /// What this second is: the front app's ordinary window, picked as `attachFrontWindow` picks it, and whether Tako may go.
+    func autoFollowLook() {
+        guard goo != nil, gooPanel != nil else { return }
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontIsTako = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let win = frontIsTako ? nil : openWindows().first { $0.pid == front?.processIdentifier && $0.frame.width > 300 && $0.frame.height > 200 }
+        let due = autoFollow.look(now: CACurrentMediaTime(), window: win?.id, frontIsTako: frontIsTako, attached: stuckOn ? target?.id : nil,
+                                  muted: attention.muted, hidden: attention.hidden, grabbed: goo.mode == .grabbed, away: autoFollowAsleep,
+                                  blocked: desktopPanel && sideOpen)   // a desktop conversation open: the panel stays where it is
+        guard let due, let edge = openWindows().first(where: { $0.id == due })?.frame.maxX else { return }
+        autoAttach(to: due, edge: edge)
+    }
+
+    /// Onto the window's right edge by itself: no panel raised, no app activated, no sound.
+    func autoAttach(to id: Int, edge: CGFloat) {
+        if goo.sleeping { goo.wake(startled: false) }
+        goo.dockDestination = nil
+        goo.stick(to: edge, window: id, automatic: true)
+        log("auto-follow: onto \(id)")
     }
 }

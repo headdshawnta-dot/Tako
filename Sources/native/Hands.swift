@@ -486,6 +486,9 @@ extension Controller {
         if name == "closeDocument" { return await closeDocument(command["document"] as? String ?? "", onlyIfHeld: command["held"] as? Bool ?? false) }
         if name == "openDocument" { return openDocument(command["document"] as? String ?? "", in: command["app"] as? String) }
         if name == "desktopAI" { return await DesktopAI.run(command, base: url) }
+        if name == "stickTo" {
+            return await stickToRequested(command["window"] as? String ?? (command["window"] as? Int).map(String.init))
+        }
         let window = command["window"] as? String ?? (command["window"] as? Int).map(String.init)
         guard let win = await resolve(window) else {
             if name == "fill", command["chatProof"] != nil {

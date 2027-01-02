@@ -4116,5 +4116,146 @@ class FocusAndPasteFixes(unittest.TestCase):
         self.assertEqual(rows, [{"name": "改稿", "window": "1", "chat": None, "key": "a", "state": "held", "trouble": "Keynote 的窗口没了，图没放进去。"}])
 
 
+class AutoFollowAfterAMinute(unittest.TestCase):
+    """Tako goes over to the window the owner has stayed on for a minute, by itself (AutoFollow.swift)."""
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+    def test_the_minute_on_one_window_and_what_stops_or_restarts_it(self):
+        out = _swift_run(["AutoFollow.swift"], r"""
+var a = AutoFollow()
+var t = 0.0
+@discardableResult func tick(_ window: Int?, frontIsTako: Bool = false, attached: Int? = nil, muted: Bool = false,
+                             hidden: Bool = false, grabbed: Bool = false, away: Bool = false, blocked: Bool = false) -> Int? {
+    t += 1
+    return a.look(now: t, window: window, frontIsTako: frontIsTako, attached: attached, muted: muted, hidden: hidden, grabbed: grabbed, away: away, blocked: blocked)
+}
+func restart() { a = AutoFollow(); t = 0 }
+
+// one minute on the same window: not one look less, not one more
+restart()
+precondition(tick(7) == nil)
+for _ in 0..<59 { precondition(tick(7) == nil) }
+precondition(a.counted == 59)
+precondition(tick(7) == 7)
+
+// Tako in front (its panel clicked, talking to it) is not a change of window
+restart()
+tick(7)
+for _ in 0..<20 { tick(7) }
+for _ in 0..<10 { precondition(tick(nil, frontIsTako: true) == nil) }
+precondition(a.candidate == 7 && a.counted == 30)
+for _ in 0..<29 { precondition(tick(7) == nil) }
+precondition(tick(7) == 7)
+
+// another app with no ordinary window (the desktop, a small window) clears it
+restart()
+for _ in 0..<30 { tick(7) }
+precondition(tick(nil) == nil)
+precondition(a.candidate == nil && a.counted == 0)
+
+// another window starts the minute again
+restart()
+for _ in 0..<30 { tick(7) }
+precondition(a.counted == 29)
+precondition(tick(8) == nil)
+precondition(a.candidate == 8 && a.counted == 1)
+for _ in 0..<58 { precondition(tick(8) == nil) }
+precondition(tick(8) == 8)
+
+// already on it: nothing; peeled off (or the window closed), a fresh minute
+restart()
+for _ in 0..<70 { precondition(tick(7, attached: 7) == nil) }
+precondition(a.counted == 0)
+precondition(tick(7) == nil)
+precondition(a.counted == 1)
+for _ in 0..<58 { precondition(tick(7) == nil) }
+precondition(tick(7) == 7)
+
+// stuck on another window: the minute for a new window runs, and it goes over to it
+restart()
+for _ in 0..<30 { precondition(tick(8, attached: 7) == nil) }
+precondition(a.counted == 29)
+for _ in 0..<30 { precondition(tick(8, attached: 7) == nil) }
+precondition(tick(8, attached: 7) == 8)
+
+// muted, hidden, grabbed, away, blocked (a desktop conversation open): the minute does not count and it does not go
+for flag in ["muted", "hidden", "grabbed", "away", "blocked"] {
+    restart()
+    tick(7)
+    for _ in 0..<30 { tick(7) }
+    precondition(a.counted == 30, flag)
+    for _ in 0..<100 {
+        precondition(tick(7, muted: flag == "muted", hidden: flag == "hidden", grabbed: flag == "grabbed", away: flag == "away", blocked: flag == "blocked") == nil, flag)
+    }
+    precondition(a.counted == 30, flag)
+    for _ in 0..<29 { precondition(tick(7) == nil, flag) }
+    precondition(tick(7) == 7, flag)
+}
+
+// peeled off by the owner (the menu, or torn off by dragging) pauses; a closed window or a shaken one does not
+restart()
+a.peeled("window closed"); precondition(!a.paused)
+a.peeled("window shaken"); precondition(!a.paused)
+a.peeled("poked"); precondition(!a.paused)
+a.peeled("menu"); precondition(a.paused)
+for _ in 0..<120 { precondition(tick(7) == nil) }
+precondition(a.candidate == nil && a.counted == 0)
+a.ownerStuck()
+precondition(tick(7) == nil)
+for _ in 0..<58 { precondition(tick(7) == nil) }
+precondition(tick(7) == 7)
+a.peeled("dragged away"); precondition(a.paused)
+a.ownerStuck(); precondition(!a.paused)
+
+// a stall or a sleep between two looks: not time on the window
+a = AutoFollow()
+func at(_ now: Double, _ window: Int?) -> Int? { a.look(now: now, window: window, frontIsTako: false, attached: nil) }
+for s in 0...30 { _ = at(Double(s), 7) }
+precondition(a.counted == 30)
+precondition(at(100, 7) == nil)
+precondition(a.counted == 0)
+for s in 101...159 { precondition(at(Double(s), 7) == nil) }
+precondition(at(160, 7) == 7)
+print("auto follow verified")
+""", "tako-autofollow-")
+        self.assertEqual(out.strip(), "auto follow verified")
+
+    def test_the_look_keeps_the_rules_and_the_owner_only_ways_resume(self):
+        controller, goo, hands, follow = native("Controller"), native("Goo"), native("Hands"), native("AutoFollow")
+
+        def code(text):
+            return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+
+        start = controller[controller.index("func startAutoFollow()"):controller.index("func autoFollowLook()")]
+        look = controller[controller.index("func autoFollowLook()"):controller.index("func autoAttach")]
+        auto = controller[controller.index("func autoAttach"):]
+        auto = auto[:auto.index("\n}")]
+        # The only two "truly away" notices; never attention.away (two minutes with no input is the owner reading).
+        self.assertIn("NSWorkspace.screensDidSleepNotification", start)
+        self.assertIn("com.apple.screenIsLocked", start)
+        self.assertNotIn("attention.away", code(start) + code(look))
+        self.assertIn("guard !selfTest else { return }", start)
+        # The same pick as the Dock line, the same skip conditions, nothing else.
+        self.assertIn("$0.pid == front?.processIdentifier && $0.frame.width > 300 && $0.frame.height > 200", look)
+        for condition in ("muted: attention.muted", "hidden: attention.hidden", "grabbed: goo.mode == .grabbed", "away: autoFollowAsleep",
+                          "desktopPanel && sideOpen", "stuckOn ? target?.id : nil"):
+            self.assertIn(condition, look)
+        # The panel waiting with its old window on another Space is not a skip: the window the owner went to still counts.
+        self.assertNotIn("gooPanel.isVisible", look)
+        # Onto a window by itself: no panel raised, no app activated, no sound.
+        self.assertIn("goo.stick(to: edge, window: id, automatic: true)", auto)
+        for noisy in ("orderFrontRegardless", ".activate(", "NSSound", "orderFront("):
+            self.assertNotIn(noisy, auto)
+        # Manual ways raise the panel and resume; the automatic stick does not lift a pause.
+        self.assertIn("gooPanel.orderFrontRegardless()", native("Controller").split("func attachNow", 1)[1].split("func toggleTeaching", 1)[0])
+        self.assertIn("if !automatic { host.autoFollow.ownerStuck() }", goo)
+        self.assertIn("host.autoFollow.peeled(reason)", goo)
+        self.assertIn('static let pauseReasons: Set<String> = ["menu", "dragged away"]', follow)
+        self.assertIn("static let dwell: Double = 60", follow)
+        self.assertNotIn("CACurrentMediaTime", follow)   # pure: the clock is handed in
+        self.assertIn('if name == "stickTo"', hands)
+        self.assertIn("func stickToRequested", controller)
+
+
 if __name__ == "__main__":
     unittest.main()

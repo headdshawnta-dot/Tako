@@ -268,6 +268,7 @@ WorkBuddy 和 Qoder CN 可以直接运行各自的命令行智能体，不需要
 | `Acts.swift` | 干活时演的小场景：面板按固定词（想、查、跑、看、读、写回答、听、等你点头、重试）告诉它在做哪类事，每个场景有原版演法，装扮可以换成自己的 |
 | `Enchant.swift` | 窗口四周的墨边和墨圈 |
 | `Windows.swift` | 粘在哪个窗口、跟随、找回、层级；不能粘的应用名单 |
+| `AutoFollow.swift` | 自己跟过去（纯判断）：主人在同一个普通窗口上停满 60 秒、Tako 又没贴着它，就贴到右边沿。禁言、隐藏、拖动、锁屏与屏幕睡、离开屏幕时不走；主人取下（菜单或拖走扯下）后暂停，手动贴回（Dock 行、贴回、拖回、快捷键、`stickTo`）才恢复。`Controller.autoFollowLook` 每秒看一次，原生命令 `stickTo` 同手动贴 |
 | `SidePanel.swift` | 面板窗口，以及网页发给 app 的全部消息 |
 | `MakeRoom.swift` | 挪窗口让位、全屏、挪回去、崩溃后恢复 |
 | `WeChatHeader.swift`、`HeaderCapture.swift` | 读微信顶部标题、贴在钉钉上时读它的聊天名，告诉大脑（`looking`、`/current`）并记下大脑确认的聊天；贴窗与到场观察共享一次本机截取和识字；比聊天名的规则 `sameChatName` |

@@ -947,8 +947,11 @@ final class Goo {
     }
 
     /// `latching`: set down by hand. The strands shoot out one after another, the side against the glass flattens, the ink spreads from where it touched, and then it slides to its place.
-    func stick(to edge: CGFloat, window id: Int? = nil, latching: Bool = false) {
+    /// `automatic`: the owner did not do this (auto-follow, `AutoFollow`), so it does not count as sticking it back and
+    /// does not lift the pause a peel-off by the owner left.
+    func stick(to edge: CGFloat, window id: Int? = nil, latching: Bool = false, automatic: Bool = false) {
         mode = .attached
+        if !automatic { host.autoFollow.ownerStuck() }
         let touched = V(edge, c.y)
         if let id { host.adopt(id, contact: touched) } else if let current = host.target?.id { host.adopt(current, contact: touched) }
         host.setWatching(true)
@@ -974,6 +977,7 @@ final class Goo {
     func peelOff(reason: String) {
         // Tore completely free.
         mode = mode == .grabbed ? .grabbed : .free
+        host.autoFollow.peeled(reason)
         host.enchant.peel(at: c)
         host.setWatching(false)
         host.entrusted.peeled()
