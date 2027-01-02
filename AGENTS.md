@@ -2,6 +2,8 @@
 
 Desktop soft-body companion that sticks to a window and gives it intelligence. README is the public product page. If `.local/AGENTS.private.md` exists, read it too: it holds this machine's private rules, and `.local/STATUS.md` holds the current verified state.
 
+> **现在运行的是 HanaAgent 版。** 原生身体（`Sources/native`）不变；原版 Python 大脑停用，入口 `tako_server.py` 是指向 `hana_server.py` 的薄入口，原版另存 `tako_server_upstream.py`。现行架构、数据位置与开发方式见 `docs/HANA.md`。下面这份规则里，约束原生身体的部分（发送防线、面板、声音、窗口、权限等）继续生效；讲原版大脑（Codex/办公智能体线程、托付、梯子、记录、其它 agent 的 `tako` 命令等）的段落已停用，只作参照。
+
 This repository is public. Personal paths, names, chat content, keys and client facts never enter it: whatever is personal goes in `~/Library/Application Support/Tako/config.json`. `scripts/check_public.sh` guards this on every push.
 
 ## Rules that must hold
