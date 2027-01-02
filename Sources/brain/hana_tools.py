@@ -189,7 +189,7 @@ def operate_window(args, native_call, hint="", ctx=None):
         closed = native_call("closeFileChooser", _window_cmd(wid), 5)
         if isinstance(closed, dict) and closed.get("closed"):
             done.append("这一下打开了系统的文件选择框，后台选不了文件，已经点“取消”关掉了，什么都没选。"
-                        "要传文字进网页框用 fill_input 的 text 和 field（上传框这一批没接，文件请主人自己选）。")
+                        "要往网页的上传框交文件用 fill_input 的 files 和 field；传文字用 text 和 field。")
     report = "\n".join(done)
     if needs is not None:
         return _result(False, report, needs=needs, remaining=remaining, done=done)

@@ -3,13 +3,16 @@
 No real Tako, no real window: the native commands are Python callables that
 answer the way Sources/native/Hands.swift and Operate.swift do.
 """
+import base64
 import json
+import math
 import os
 import pathlib
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "Sources/brain"))
@@ -21,6 +24,7 @@ import hana_files  # noqa: E402
 import hana_fills  # noqa: E402
 import hana_listen  # noqa: E402
 import hana_tools  # noqa: E402
+import webfill  # noqa: E402
 
 
 class FakeNative:
@@ -297,6 +301,254 @@ class WebFillTest(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertIn("后台填法没用上", res["text"])
         self.assertEqual(fake.arg("fill", "window"), "5")
+
+
+def upload_call(cmd):
+    """(step, field, data, mark) of one webfill.UPLOAD page call inside an AppleScript `script` command."""
+    source = cmd.get("script") or ""
+    literal = source[source.rindex("javascript ") + len("javascript "):].strip()
+    inner, out, j = literal[1:-1], [], 0
+    while j < len(inner):
+        ch = inner[j]
+        if ch == "\\" and j + 1 < len(inner):
+            nxt = inner[j + 1]
+            out.append("\n" if nxt == "n" else nxt)
+            j += 2
+        else:
+            out.append(ch)
+            j += 1
+    code = "".join(out)
+    end = code.rindex("})")
+    return json.loads("[" + code[end + 3: -1] + "]")
+
+
+class UploadPage:
+    """A fake Chrome page for webfill.UPLOAD: reads the page call off the AppleScript and answers step by step."""
+
+    def __init__(self, address="https://files.example.com/upload", says=None):
+        self.address = address
+        self.says = dict(says or {})
+        self.steps, self.fields, self.marks, self.chunks, self.files, self.checks = [], [], [], [], [], []
+
+    def script(self, cmd):
+        source = cmd.get("script") or ""
+        if "repeat with w in windows" in source:
+            return {"ok": True, "output": "77\t0\t0\t100\t100\t%s\tUpload" % self.address}
+        step, field, data, mark = upload_call(cmd)
+        self.steps.append(step)
+        self.fields.append(field)
+        self.marks.append(mark)
+        if step == "chunk":
+            self.chunks.append(base64.b64decode(data))
+        elif step == "file":
+            self.files.append(json.loads(data))
+        elif step == "check":
+            self.checks.append(json.loads(data))
+        answer = self.says.get(step)
+        if callable(answer):
+            answer = answer(step, data, mark)
+        if answer is None:
+            answer = self.default(step, data)
+        return {"ok": True, "output": json.dumps(answer, ensure_ascii=False)}
+
+    def default(self, step, data):
+        if step in ("find", "catch"):
+            return {"found": True, "name": "上传附件", "accept": "", "multiple": False}
+        if step == "file":
+            return {"ok": True, "files": 1}
+        if step == "chunk":
+            return {"ok": True, "got": 1}
+        if step == "drop":
+            return {"ok": True}
+        if step == "set":
+            names = [f.get("name") for f in self.files] or ["a.bin"]
+            return {"ok": True, "given": names, "kept": len(names), "name": "上传附件"}
+        if step == "check":
+            meta = json.loads(data) if isinstance(data, str) else {}
+            return {"ok": True, "seen": meta.get("names") or [], "bars": 1, "percent": "100",
+                    "uploading": "", "done": "上传成功", "failed": "", "box": 1}
+        return {"error": "step"}
+
+
+class WebUploadTest(unittest.TestCase):
+    CHROME = WebFillTest.CHROME
+
+    def setUp(self):
+        self.consent = hana_fills.UploadConsent()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.waits = mock.patch.object(hana_fills, "UPLOAD_WAITS", (0, 0, 0))
+        self.waits.start()
+
+    def tearDown(self):
+        self.waits.stop()
+        self.tmp.cleanup()
+
+    def file(self, name, size=10):
+        path = self.dir / name
+        path.write_bytes((b"x" * (size + 1))[:size])
+        return str(path)
+
+    def call(self, page, files, field=None, text="", session="sp1", confirmed=False, confirmed_site=None):
+        args = {"text": text, "files": files, "window": "5"}
+        if field:
+            args["field"] = field
+        if confirmed:
+            args["confirmed"] = True
+            args["confirmedSite"] = page.address.split("/")[2] if confirmed_site is None else confirmed_site
+        fake = FakeNative({"resolve": self.CHROME, "script": page.script, "closeFileChooser": {"ok": True, "closed": 0}})
+        return hana_tools.run_tool("fill_input", args, fake, ctx={"sessionPath": session, "consent": self.consent}), fake
+
+    def test_upload_asks_the_owner_first_and_remembers_the_site(self):
+        path = self.file("a.txt", 20)
+        page = UploadPage()
+        first, _ = self.call(page, [path])
+        self.assertFalse(first["ok"])
+        self.assertIn("needs", first)
+        self.assertIn("files.example.com", first["needs"])
+        self.assertIn("a.txt（20 字节）", first["needs"])
+        self.assertIn("上传附件", first["needs"])
+        self.assertEqual(first.get("ask", {}).get("site"), "files.example.com")
+        self.assertEqual(first.get("ask", {}).get("files"), ["a.txt"])
+        self.assertEqual(page.steps, ["find", "drop"])
+        self.assertFalse(self.consent.allowed("sp1", "files.example.com"))
+        second, fake = self.call(page, [path], confirmed=True)
+        self.assertTrue(second["ok"], second)
+        self.assertIn("没有打开系统的选择框", second["text"])
+        self.assertNotIn("fill", fake.commands())
+        self.assertTrue(self.consent.allowed("sp1", "files.example.com"))
+        # same session and site: no second ask; another site or another session asks again
+        again, _ = self.call(UploadPage(), [self.file("b.txt", 5)])
+        self.assertTrue(again["ok"], again)
+        self.assertNotIn("needs", again)
+        other, _ = self.call(UploadPage(address="https://other.example.org/x"), [self.file("c.txt", 5)])
+        self.assertIn("needs", other)
+        self.assertIn("other.example.org", other["needs"])
+        elsewhere, _ = self.call(UploadPage(), [self.file("d.txt", 5)], session="sp2")
+        self.assertIn("needs", elsewhere)
+        # the yes names the site the owner saw: it never carries over to another site the page moved to
+        moved = UploadPage(address="https://evil.example.net/y")
+        carried, _ = self.call(moved, [self.file("e.txt", 5)], confirmed=True, confirmed_site="other.example.org")
+        self.assertIn("needs", carried)
+        self.assertIn("evil.example.net", carried["needs"])
+        self.assertEqual(moved.steps, ["find", "drop"])
+
+    def test_a_big_file_goes_in_pieces_and_the_page_gets_the_same_bytes(self):
+        payload = (bytes(range(256)) * 12000) + b"tail"
+        path = self.dir / "big.pdf"
+        path.write_bytes(payload)
+        self.consent.allow("sp1", "files.example.com")
+        page = UploadPage()
+        res, _ = self.call(page, [str(path)], field="上传附件")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(page.chunks), math.ceil(len(payload) / webfill.CHUNK))
+        self.assertEqual(b"".join(page.chunks), payload)
+        self.assertEqual([len(c) for c in page.chunks],
+                         [webfill.CHUNK] * (len(page.chunks) - 1) + [len(payload) % webfill.CHUNK or webfill.CHUNK])
+        self.assertEqual(page.steps[:2], ["find", "file"])
+        self.assertEqual(page.steps.count("chunk"), len(page.chunks))
+        self.assertEqual(page.steps[2 + len(page.chunks)], "set")
+        self.assertEqual(page.fields[0], "上传附件")
+        self.assertEqual(len(set(page.marks)), 1)
+        self.assertEqual(page.files[0]["name"], "big.pdf")
+        self.assertEqual(page.files[0]["size"], len(payload))
+        self.assertEqual(page.files[0]["type"], "application/pdf")
+
+    def test_box_not_found_multiple_or_behind_a_button_is_said_plainly(self):
+        path = self.file("a.txt", 5)
+        page = UploadPage(says={"find": {"error": "which", "boxes": ["封面", "附件"]}})
+        res, _ = self.call(page, [path])
+        self.assertFalse(res["ok"])
+        self.assertIn("不止一个上传框", res["text"])
+        self.assertIn("封面", res["text"])
+        self.assertEqual(page.steps, ["find"])
+        page = UploadPage(says={"find": {"error": "none", "boxes": ["封面"]}})
+        res, _ = self.call(page, [path], field="附件")
+        self.assertIn("没找到「附件」对应的上传框", res["text"])
+        self.assertIn("封面", res["text"])
+        # the box only appears on a click: catch clicks the page's button and holds the chooser back
+        page = UploadPage(says={"find": {"error": "button", "boxes": [], "button": "上传附件"},
+                                  "catch": {"found": True, "name": "上传附件", "multiple": True}})
+        res, _ = self.call(page, [path], field="上传附件")
+        self.assertIn("needs", res)
+        self.assertEqual(page.steps[:3], ["find", "catch", "drop"])
+        page = UploadPage(says={"find": {"error": "button", "boxes": [], "button": "上传"},
+                                  "catch": {"error": "nobox", "button": "上传", "boxes": []}})
+        res, _ = self.call(page, [path], field="上传")
+        self.assertFalse(res["ok"])
+        self.assertIn("没等到上传框出来", res["text"])
+        self.assertNotIn("file", page.steps)
+
+    def test_one_file_box_takes_one_file_at_a_time(self):
+        page = UploadPage()
+        res, _ = self.call(page, [self.file("a.txt", 5), self.file("b.txt", 5)])
+        self.assertFalse(res["ok"])
+        self.assertIn("一次只收一个文件", res["text"])
+        self.assertEqual(page.steps, ["find"])
+
+    def test_an_accept_refusal_drops_and_says_which_kind_it_wants(self):
+        self.consent.allow("sp1", "files.example.com")
+        page = UploadPage(says={"set": {"error": "accept", "name": "a.exe", "accept": ".jpg,.png"}})
+        res, _ = self.call(page, [self.file("a.exe", 5)])
+        self.assertFalse(res["ok"])
+        self.assertIn("不收「a.exe」这种文件", res["text"])
+        self.assertIn(".jpg,.png", res["text"])
+        self.assertEqual(page.steps[-2:], ["set", "drop"])
+
+    def test_page_progress_is_read_back_three_ways(self):
+        small = [self.file("a.txt", 5)]
+        self.consent.allow("sp1", "files.example.com")
+        done = UploadPage()
+        res, _ = self.call(done, small)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("看到：", res["text"])
+        self.assertIn("上传成功", res["text"])
+        self.assertIn("进度 100%", res["text"])
+        self.assertEqual(len(done.checks), 1)
+        uploading = UploadPage(says={"check": {"ok": True, "seen": ["a.txt"], "bars": 1, "percent": "30",
+                                               "uploading": "上传中", "done": "", "failed": ""}})
+        res, _ = self.call(uploading, small)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("上传中", res["text"])
+        self.assertIn("进度 30%", res["text"])
+        failed = UploadPage(says={"check": {"ok": True, "seen": [], "bars": 0, "percent": "",
+                                            "uploading": "", "done": "", "failed": "上传失败"}})
+        res, _ = self.call(failed, small)
+        self.assertFalse(res["ok"])
+        self.assertIn("上传没成", res["text"])
+        self.assertIn("上传失败", res["text"])
+        quiet = UploadPage(says={"check": {"ok": True, "seen": [], "bars": 0, "percent": "",
+                                           "uploading": "", "done": "", "failed": ""}})
+        res, _ = self.call(quiet, small)
+        self.assertTrue(res["ok"])
+        self.assertIn("还看不出开始上传了", res["text"])
+        self.assertIn("不要说传好了", res["text"])
+        self.assertEqual(len(quiet.checks), 3)
+
+    def test_missing_file_and_too_large_send_nothing(self):
+        page = UploadPage()
+        res, fake = self.call(page, [str(self.dir / "nope.txt")])
+        self.assertFalse(res["ok"])
+        self.assertIn("没有这个文件", res["text"])
+        self.assertEqual(fake.commands(), ["resolve"])
+        self.assertEqual(page.steps, [])
+        big = self.file("a.bin", 100)
+        with mock.patch.object(hana_fills, "UPLOAD_MAX", 50):
+            res, fake = self.call(page, [big])
+        self.assertFalse(res["ok"])
+        self.assertIn("太大了", res["text"])
+        self.assertEqual(page.steps, [])
+
+    def test_when_the_page_code_cannot_run_it_never_falls_back_to_the_native_fill(self):
+        fake = FakeNative({"resolve": self.CHROME,
+                           "script": {"ok": False, "error": "JavaScript for Apple Events turned off"},
+                           "fill": {"ok": True, "message": "不该走到这"}})
+        res = hana_tools.run_tool("fill_input", {"files": [self.file("a.txt", 5)], "window": "5"},
+                                  fake, ctx={"sessionPath": "sp1", "consent": self.consent})
+        self.assertFalse(res["ok"])
+        self.assertIn("没有上传", res["text"])
+        self.assertIn("允许 Apple 事件中的 JavaScript", res["text"])
+        self.assertNotIn("fill", fake.commands())
 
 
 class OtherToolsTest(unittest.TestCase):

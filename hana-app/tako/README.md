@@ -13,7 +13,7 @@ Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（�
 | `look_at_window` | `look` | 只读（免审） |
 | `look_at_file` | 适配器内 `hana_files.page_pictures` | 只读（免审） |
 | `point_at` | `point` | 只读（免审） |
-| `fill_input` | `resolve` → `fill`；微信先 `titles` 对标题、必要时 `openChat`；网页框走 `script` 里的 `webfill` 页内填 | 默认审 |
+| `fill_input` | `resolve` → `fill`；微信先 `titles` 对标题、必要时 `openChat`；网页框走 `script` 里的 `webfill` 页内填；Chrome 网页上传框走 `script` 里的 `webfill.UPLOAD`（分块交文件，`needs` 时用 `sdk.userInteraction.ask` 问主人，确认后带 `confirmed` 续传） | 默认审 |
 | `operate_window` | `resolve` → `step`… → `endSteps` → `look`（浏览器点击后 `closeFileChooser`） | 默认审；`needs` 时用 `sdk.userInteraction.ask` 问主人 |
 | `run_in_app` | `script`（只允许脚本白名单里的应用，脚本底线沿用 `guards.unsafe_script`） | 默认审 |
 | `read_wechat` | 适配器里 `wechat_reader`（未配置时如实说读不到） | 只读（免审） |
@@ -23,6 +23,8 @@ Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（�
 | `remind_at_arrival` | 适配器里 `hana_arrivals`（到场时用 `notify` 或对话提醒） | 默认审 |
 
 结果的图片以 `{type:"image", mimeType, data}` 内容块随文字一起返回（`look_at_window` 的截图、`operate_window` 做完后的截图、`look_at_file` 的页图）。
+
+网页上传（`fill_input` 带 `files` 到 Chrome 窗口）：只走 Chrome；一次总大小上限 300 MB，超了直接说太大；每个网站同一段会话第一次传前问主人一次（内存记住，重启要重问）；只把文件交给页面的上传框，不弹系统的选择框、不点提交或发布；接完后看页面三轮回执，看不出开始就照实说。
 
 ## 怎么够到 Tako
 
@@ -45,7 +47,6 @@ Tako 的身体不动，脑是 HanaAgent 会话。这个 App 把 Tako 的手（�
 
 ## 本批没搬过来的（别当作有）
 
-- 网页上传框（files 传进网页）这一批没接：填文字走 `field`，文件要主人自己选；点上传按钮弹出的系统文件选择框会被关掉（取消，不选任何东西）。
 - 群里/钉钉按名字打开对话：`open_chat` 只做微信。
 - 系统提醒事项接进了内存比对（提醒事项里提到某个聊天名，打开那段聊天时提醒一次）；日历只收进内存，没有拿它做提醒。
 - 听课的自动要点生成没搬：`listen` 的 note 由模型写；全文和笔记在 stop 时存文件。

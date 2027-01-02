@@ -34,8 +34,9 @@ HanaAgent 自身不改：会话记录、长期记忆、`automation`、`notify` �
 - `hana_files.py`：doc / ppt / pdf 转前几页图（Quick Look 或 pdftoppm，LibreOffice 转 PDF）；>400KB 的图
   压成 1600px JPEG。
 - `hana_tools.py`：工具的后端处理，经 `_native_call` 走 `Sources/native/Hands.swift` 的 `run()`。
-- `hana_fills.py`：`fill_input` 的微信指定对话（`chat`，先核对标题）与网页框（`field`，webfill）；要前台的
-  排队（`needsFront`，30 分钟过期，可 `cancel`）；不确定的粘贴当终态。
+- `hana_fills.py`：`fill_input` 的微信指定对话（`chat`，先核对标题）、网页框（`field`，webfill）与 Chrome 网页
+  上传框（`files`，`webfill.UPLOAD`，分块 base64，一次最多 300 MB）；要前台的排队（`needsFront`，30 分钟过期，
+  可 `cancel`）；不确定的粘贴当终态。上传前按会话记网站同意（`UploadConsent`，只在内存），第一次问主人。
 - `hana_arrivals.py`：到场提醒（`remind_at_arrival`）；`/ladder/sources` 只收进内存比对聊天名。
 - `hana_listen.py`：听课（要本机 Whisper）。
 - 原版大脑的其余模块（turns/hands/entrusted/ladder/records/ontology/office/codex_runtime 等）还在，
@@ -82,7 +83,14 @@ HanaAgent 的会话记录在 `~/.hanako-cn/studios/<studio>/agents/hanako/sessio
 - App（Node）→ `POST /tool`（带 token）→ `hana_tools.py` → `_native_call` → 原生 `run()` → 结果
   整理成 `{ok, text, images}`。
 - 权限：只读的 `list_windows`、`look_at_window`、`look_at_file`、`point_at` 免审；其余走 HanaAgent
-  的审核；`operate_window` 遇要拍板的动作会 `sdk.userInteraction.ask` 确认后带 `confirmed` 续跑。
+  的审核；`operate_window` 遇要拍板的动作、`fill_input` 遇首次往某网站上文件，会 `sdk.userInteraction.ask`
+  确认后带 `confirmed` 续跑。
+- 网页上传（`fill_input` 带 `files` 到 Chrome 窗口）：页内 `webfill.UPLOAD` 先 `find`（按 `field` 的名字、
+  文件类型 kind、accept 打分），只在 error=button 时 `catch`（页内点一下上传按钮并 preventDefault 截住系统选择框）；
+  文件按 1.5 MB 一块 base64 `chunk`，`set` 用 DataTransfer 交给框并触发 input/change；不点提交或发布，
+  失败 `drop` 清理；`set` 后按 1.5/2.5/4 秒三轮 `check` 看文件名/进度/完成/失败，看不出开始就照实说。
+  只 Chrome；一次总大小上限 300 MB（超过直接说太大）。拍板按会话+网站记在内存，进程重启重问；
+  拒绝/超时/中止就不传并 `drop`。
 - 硬边界在原生：只填不发、消息应用拒 Enter、密码框拒、不代主人切窗口。
 
 ## 到点与到场

@@ -1,5 +1,5 @@
 // Tako's hands for any HanaAgent session.
-// Seven tools, all ending in Tako's adapter (POST /tool on 127.0.0.1) and then in Tako's native hands.
+// Twelve tools, all ending in Tako's adapter (POST /tool on 127.0.0.1) and then in Tako's native hands.
 // The floor stays in the native app: filling never sends, message-app Enter stays refused, a password field is refused.
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { callTako, failureTracker, stableKey, toContent } from "./tako_client.js";
@@ -92,7 +92,7 @@ export default defineApp(async (sdk) => {
   await sdk.tools.register({
     name: "fill_input",
     description:
-      "Tako 的手：把文字填进窗口的输入框，不发送。files 是一起放进去的本机文件绝对路径。填到微信时用 chat 指定对话名，会先打开那段对话；粘在微信上且不填 chat 就是当前对话。网页里用 field 说填哪个框，在后台填，框里原有的字会被替换，空 text 就是清空。要前台才能放时会排好，主人切过去自动放；再调一次替换排着的，cancel:true 取消（带 chat 只取消给那个人的）。不断送：绝不按回车、不点发送按钮。填完照实告诉主人，请他自己核对并发送。",
+      "Tako 的手：把文字填进窗口的输入框，不发送。files 是一起放进去的本机文件绝对路径。填到微信时用 chat 指定对话名，会先打开那段对话；粘在微信上且不填 chat 就是当前对话。Chrome 网页里用 field 说填哪个框，在后台填，框里原有的字会被替换，空 text 就是清空；Chrome 网页的上传框用 files 交文件（可加 field 说哪个上传框），在后台交，不弹系统的文件选择框，也不点提交或发布；文件会离开这台电脑，同一段对话第一次传到某个网站前会先问主人一次。要前台才能放时会排好，主人切过去自动放；再调一次替换排着的，cancel:true 取消（带 chat 只取消给那个人的）。绝不按回车、不点发送按钮。填完照实告诉主人，请他自己核对并发送。",
     parameters: {
       type: "object",
       properties: {
@@ -100,13 +100,64 @@ export default defineApp(async (sdk) => {
         files: { type: "array", items: { type: "string" } },
         window: WINDOW_ARG,
         chat: { type: "string", description: "微信里要填给的对话名（先打开那段、确认是它再填）；不填就是现在开着的那段。" },
-        field: { type: "string", description: "网页里填哪个框：框的标签、占位文字或旁边的标题，如 Lyrics、Song Title。不填就是光标所在的框。" },
+        field: { type: "string", description: "网页里填哪个框：框的标签、占位文字或旁边的标题，如 Lyrics、Song Title；传文件就是说哪个上传框（上传按钮或那一块上的字）。不填就是光标所在的框。" },
         cancel: { type: "boolean", description: "取消排着的那份；带 chat 只取消给那个人的。" },
       },
       additionalProperties: false,
     },
-    timeoutMs: 120000,
-    execute: (raw) => run("fill_input", ["text", "files", "window", "chat", "field", "cancel"], raw, 110000),
+    timeoutMs: 600000,
+    execute: async (raw) => {
+      const args = raw || {};
+      const { sessionPath } = contextOf(args);
+      // `confirmed` is never taken from the model's own args: only this code adds it, and only after the owner agreed.
+      const sent = cleanArgs(["text", "files", "window", "chat", "field", "cancel"], args);
+      const data = await callTako({
+        fetchImpl,
+        dataDir: sdk.dataDir,
+        name: "fill_input",
+        args: sent,
+        sessionPath,
+        timeoutMs: 580000,
+      });
+      if (!data.needs) return pack("fill_input", sent, sessionPath, data);
+      // A file hand-over leaves this Mac: the backend asks first, the question goes to the owner once per site.
+      const needs = String(data.needs).slice(0, 400);
+      let answer = null;
+      if (sessionPath) {
+        try {
+          answer = await sdk.userInteraction.ask({
+            sessionPath,
+            title: "Tako 要主人拍板",
+            message: needs,
+            timeoutMs: 180000,
+          });
+        } catch (err) {
+          answer = null;
+        }
+      }
+      const action = answer && answer.action ? String(answer.action) : "";
+      if (action !== "confirmed") {
+        const why =
+          action === "rejected"
+            ? "主人没批准"
+            : action === "timeout"
+              ? "主人一直没有回答（超时）"
+              : action === "aborted"
+                ? "问话被取消了"
+                : "没有拿到主人的批准（这段对话没有可问的地方）";
+        return { content: toContent(why + "：" + needs + "没有上传，什么都没传。"), isError: true };
+      }
+      const data2 = await callTako({
+        fetchImpl,
+        dataDir: sdk.dataDir,
+        name: "fill_input",
+        // The site the owner saw is echoed back: the backend will not take that yes for another site.
+        args: { ...sent, confirmed: true, confirmedSite: String((data.ask && data.ask.site) || "") },
+        sessionPath,
+        timeoutMs: 400000,
+      });
+      return pack("fill_input", sent, sessionPath, data2);
+    },
   });
 
   await sdk.tools.register({

@@ -17,6 +17,7 @@ Nothing here sends: no Return, no send button, no message.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import difflib
 import secrets
@@ -24,6 +25,7 @@ import threading
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import urlparse
 
 import hana_chat
 import webfill
@@ -314,10 +316,9 @@ def _queued_message(reason, app, what, item):
 
 # ---------------------------------------------------------------- a web page's field, from inside
 
-def fill_page(text, field, shown, native_call):
-    """Into a field of a web page behind the owner's back. (result or None, why when the page code can't run)."""
+def _page_runner(shown, native_call):
+    """Runs Tako's own page code in the browser: run(source, within) gives (output, None), or (None, why it can't run there)."""
     app, bundle = webfill.BROWSERS[shown["bundle"]], shown["bundle"]
-    text = (text or "").rstrip("\r\n")
     wid = str(shown.get("id") or "")
 
     def run(source, within=15):
@@ -329,6 +330,14 @@ def fill_page(text, field, shown, native_call):
         if webfill.scripting_off(str((result or {}).get("error") or "")):
             return None, "%s 没开「允许 Apple 事件中的 JavaScript」（菜单 显示 › 开发者），主人打开一次，网页就都能在后台填了" % app
         return None, "%s 没有回应%s" % (app, ("：" + str(result.get("error")).strip()[:200]) if isinstance(result, dict) and result.get("error") else "")
+
+    return app, bundle, run
+
+
+def fill_page(text, field, shown, native_call):
+    """Into a field of a web page behind the owner's back. (result or None, why when the page code can't run)."""
+    app, bundle, run = _page_runner(shown, native_call)
+    text = (text or "").rstrip("\r\n")
 
     listed, why = run(webfill.windows_script(app))
     if listed is None:
@@ -379,6 +388,145 @@ def fill_page(text, field, shown, native_call):
     if said.get("ok"):
         return {"ok": True, "message": "在后台填进了「%s」，读回核对一致（%s 字）。没有点任何按钮。" % (name, said.get("length", 0))}, None
     return {"ok": False, "error": "填了「%s」但读回不对，现在框里是：%s" % (name, said.get("now", ""))}, None
+
+
+# ---------------------------------------------------------------- a web page's upload box, from inside
+
+# Files go to the page in pieces as data (base64) through the browser's own page code, never through the system's file chooser.
+# The files leave this Mac, so before the first hand-over to a site in a session the App asks the owner once (needs / ask).
+UPLOAD_MAX = 300_000_000      # one call's total: the pieces go one by one inside the tool's own time limit (Hana tool max 600s)
+UPLOAD_WAITS = (1.5, 2.5, 4)  # after set: the uploader starts on the change event, a moment later the page shows whether it did
+
+
+class UploadConsent:
+    """Sites the owner agreed to send files to, per asking session; memory only, a fresh start asks again."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.sites = {}
+
+    def allowed(self, session, site):
+        with self.lock:
+            return site in self.sites.get(str(session or ""), set())
+
+    def allow(self, session, site):
+        with self.lock:
+            self.sites.setdefault(str(session or ""), set()).add(site)
+
+
+DEFAULT_UPLOADS = UploadConsent()
+
+
+def _size_text(size):
+    if size >= 1_000_000:
+        return "%.1f MB" % (size / 1e6)
+    if size >= 1000:
+        return "%.0f KB" % (size / 1e3)
+    return "%d 字节" % size
+
+
+def _upload_question(site, box, paths, sizes):
+    names = "、".join("%s（%s）" % (p.name, _size_text(size)) for p, size in zip(paths, sizes))
+    if len(names) > 260:
+        names = "、".join("%s（%s）" % (p.name, _size_text(size)) for p, size in zip(paths[:3], sizes[:3])) + " 等 %d 个文件" % len(paths)
+    return "要把这些文件传到 %s 的「%s」：%s。文件会离开这台电脑，同意才传。" % (site, box, names)
+
+
+def upload_page(files, field, shown, native_call, *, session="", consent=None, confirmed=False, confirmed_site=""):
+    """Files into a web page's upload box behind the owner's back (`webfill.UPLOAD`). (result or None, why when the page code can't run).
+
+    Before the first hand-over to a site in this session the result is the ask (`needs`), and nothing is sent:
+    the App puts it to the owner and sends the same call again with confirmed=True and the site they agreed to once agreed.
+    """
+    paths = [Path(f).expanduser() for f in files]
+    missing = [str(p) for p in paths if not p.is_file()]
+    if missing:
+        return {"ok": False, "error": "没有这个文件：%s，什么都没传" % "、".join(missing)}, None
+    sizes = [p.stat().st_size for p in paths]
+    total = sum(sizes)
+    if total > UPLOAD_MAX:
+        return {"ok": False, "error": "这些文件一共 %.1f MB，太大了：后台一次最多传 %d MB，一次少传几个" % (total / 1e6, UPLOAD_MAX // 1_000_000)}, None
+    app, bundle, run = _page_runner(shown, native_call)
+    listed, why = run(webfill.windows_script(app), within=30)
+    if listed is None:
+        return None, why
+    found = webfill.which_window(listed, shown.get("title"), shown.get("frame") or {})
+    if not found:
+        return {"ok": False, "error": "认不出是 %s 的哪个窗口，什么都没传" % app}, None
+    page, address = found
+    site = urlparse(address).hostname or address[:60]
+    mark = secrets.token_hex(4)
+
+    def step(name, data=None):
+        output, why2 = run(webfill.upload_script(app, page, name, field or "", data, mark), within=30)
+        return webfill.answer(output) if why2 is None else {"error": "script", "why": why2}
+
+    # A chooser opened by an earlier click would sit over the page for nothing: close it (it is the Cancel button, nothing chosen).
+    closed = native_call("closeFileChooser", {"window": str(shown.get("id") or "")}, 5)
+    kind = webfill.kind_of(paths)
+    said = step("find", {"kind": kind})
+    if said.get("error") == "button":
+        said = step("catch", {"kind": kind})
+    boxes = "、".join(said.get("boxes") or []) or "没有"
+    errors = {"none": "页面上没找到「%s」对应的上传框。页面上的上传框有：%s。可能要先切到对应的模式或展开那一块" % (field or "", boxes),
+              "which": "页面上不止一个上传框，用 field 说传到哪个（上传按钮或那一块上的字）：%s" % boxes,
+              "nobox": "点了「%s」，没等到上传框出来，也没打开系统的选择框。可能要先选上传方式；look_at_window 看看现在是什么样" % said.get("button"),
+              "script": said.get("why"), "unreadable": "%s 回的话看不懂，什么都没传" % app}
+    if not said.get("found"):
+        return {"ok": False, "error": errors.get(said.get("error"), "没找到上传框，什么都没传")}, None
+    box = said.get("name") or field or "上传框"
+    if len(paths) > 1 and not said.get("multiple"):
+        return {"ok": False, "error": "「%s」一次只收一个文件：一个一个传，每次 files 只给一个" % box}, None
+    # The one ask: these files, to this site. Once agreed, the rest of this session's hand-overs to the same site go ahead.
+    # The agreement names the site the owner saw: a confirmation cannot carry over to another site the page moved to.
+    store = consent if consent is not None else DEFAULT_UPLOADS
+    if not store.allowed(session, site):
+        agreed = confirmed and (not confirmed_site or confirmed_site == site)
+        if not agreed:
+            step("drop")
+            question = _upload_question(site, box, paths, sizes)
+            return {"ok": False, "needs": question, "ask": {"site": site, "box": box, "files": [p.name for p in paths]}}, None
+        store.allow(session, site)
+    said = {"ok": True}
+    for path, size in zip(paths, sizes):
+        said = step("file", {"name": path.name, "type": webfill.type_of(path), "size": size, "modified": int(path.stat().st_mtime * 1000)})
+        if not said.get("ok"):
+            break
+        with path.open("rb") as handle:
+            while said.get("ok") and (piece := handle.read(webfill.CHUNK)):
+                said = step("chunk", base64.b64encode(piece).decode())
+        if not said.get("ok"):
+            break
+    else:
+        said = step("set")
+    if not said.get("ok"):
+        step("drop")
+        problems = {"gone": "页面刷新或换了，上传框不在了，什么都没传", "lost": "页面没接住文件（可能刷新了），什么都没传",
+                    "single": "「%s」一次只收一个文件：一个一个传" % box,
+                    "accept": "「%s」不收「%s」这种文件（它只收 %s），没有传。看看是不是传错了框" % (box, said.get("name"), said.get("accept")),
+                    "script": said.get("why")}
+        return {"ok": False, "error": problems.get(said.get("error"), "没传进去")}, None
+    given = said.get("given") or [p.name for p in paths]
+    # The uploader starts on the change event; a moment later the page shows whether it did.
+    seen = {}
+    for wait in UPLOAD_WAITS:
+        time.sleep(wait)
+        seen = step("check", {"names": given})
+        if seen.get("failed") or seen.get("done") or seen.get("uploading") or seen.get("percent") or seen.get("bars") or seen.get("error"):
+            break
+    signs = ["页面出现了文件名 %s" % "、".join(seen["seen"]) if seen.get("seen") else "",
+             "进度 %s%%" % seen["percent"] if seen.get("percent") else ("有进度条" if seen.get("bars") else ""),
+             "页面上写着「%s」" % seen["uploading"] if seen.get("uploading") else "",
+             "页面上写着「%s」" % seen["done"] if seen.get("done") else ""]
+    signs = "；".join(s for s in signs if s)
+    head = "在后台把 %s 交给了 %s 的「%s」，没有打开系统的选择框，也没有点发布或提交。" % ("、".join(given), site, box)
+    if isinstance(closed, dict) and closed.get("closed"):
+        head += "（先关掉了一个开着的系统文件选择框。）"
+    if seen.get("failed"):
+        return {"ok": False, "error": "%s但页面上写着「%s」：上传没成。看一眼窗口，告诉主人差在哪" % (head, seen["failed"])}, None
+    if signs:
+        return {"ok": True, "message": "%s看到：%s。上传要一会儿，传完前不要保存或发布；用 look_at_window 核对传完了再接着做" % (head, signs)}, None
+    return {"ok": True, "message": "%s但页面上还看不出开始上传了：look_at_window 看一眼。没开始就说清停在哪一步，不要说传好了。" % head}, None
 
 
 # ---------------------------------------------------------------- the tool
@@ -434,30 +582,49 @@ def fill_input(args, native_call, hint="", ctx=None):
         return _wechat_fill(text, files, native_call, wid, place_chat, True, queue, session, teller)
 
     note = ""
+    upload_note = ""
+    files_left = files
+    if bundle in webfill.BROWSERS and files:
+        consent = ctx.get("consent") if isinstance(ctx.get("consent"), UploadConsent) else DEFAULT_UPLOADS
+        result, why = upload_page(files, field, target, native_call, session=session, consent=consent,
+                                  confirmed=args.get("confirmed") is True,
+                                  confirmed_site=str(args.get("confirmedSite") or ""))
+        if result is None:
+            return _result(False, "没有上传：%s。不要去点上传按钮：系统的文件选择框后台选不了。主人打开那个开关后再调一次就行；"
+                                  "要是主人宁愿自己选，告诉主人在选择框里选哪个文件（%s），选好说一声再接着做"
+                                  % (why, "、".join(Path(f).name for f in files)))
+        if result.get("needs"):
+            return _result(False, str(result["needs"]), needs=str(result["needs"]), ask=result.get("ask"))
+        if not result.get("ok"):
+            return _result(False, str(result.get("error") or "没有上传"))
+        upload_note = str(result.get("message") or "在后台把文件交给了网页的上传框，没有点发布或提交")
+        files_left = []  # already handed over: never again through the usual fill
+        if not text.strip():
+            return _result(True, upload_note)
     if bundle in webfill.BROWSERS and text.strip():
         result, why = fill_page(text, field, target, native_call)
         if result is not None:
             said = str(result.get("message") or result.get("error") or "没有填")
-            if result.get("ok") and files:
-                said += "（网页里的文件上传这一批没接：文件没有传上去，请主人自己传。）"
+            if upload_note:
+                said = upload_note + "\n" + said
             return _result(bool(result.get("ok")), said)
         note = "（网页里的后台填法没用上：%s）" % why
 
-    res = native_call("fill", {"window": wid, "text": text, "files": files}, 40)
+    res = native_call("fill", {"window": wid, "text": text, "files": files_left}, 40)
     if not isinstance(res, dict):
         return _result(False, "Tako 没回应（它可能没在运行）。" + note)
     if res.get("ok"):
-        return _result(True, str(res.get("message") or "已填入，没有发送，等主人自己发。") + note)
+        return _result(True, (upload_note + "\n" if upload_note else "") + str(res.get("message") or "已填入，没有发送，等主人自己发。") + note)
     problem = str(res.get("error") or "没填进去")
     if res.get("needsFront"):
         # The one exception to never taking the front: the app the owner named in their own words.
         if res.get("why") in ("not_front", "covered") and bundle != WECHAT and named_app(ctx.get("ownerText"), res.get("app")):
             lent = native_call("borrowFront", {"window": wid, "bundle": bundle, "still": BORROW_STILL_SECONDS}, 40)
             if isinstance(lent, dict) and lent.get("ok"):
-                res2 = native_call("fill", {"window": wid, "text": text, "files": files}, 40)
+                res2 = native_call("fill", {"window": wid, "text": text, "files": files_left}, 40)
                 native_call("giveFrontBack", {"why": "done"}, 5)
                 if isinstance(res2, dict) and res2.get("ok"):
-                    return _result(True, str(res2.get("message") or "已填入，没有发送，等主人自己发。") + note)
+                    return _result(True, (upload_note + "\n" if upload_note else "") + str(res2.get("message") or "已填入，没有发送，等主人自己发。") + note)
                 if isinstance(res2, dict) and not res2.get("needsFront"):
                     res = res2
                     problem = str(res2.get("error") or "没填进去")
@@ -467,9 +634,9 @@ def fill_input(args, native_call, hint="", ctx=None):
             app_name = str(res.get("app") or "那个窗口")
             why_key = str(res.get("why") or "")
             reason = WHY_WORDS.get(why_key, "") % app_name if why_key in WHY_WORDS else problem.rstrip("。")
-            what = "、".join(Path(f).name for f in files) or "这段话"
-            item = queue.hold(session, wid, None, what, app_name, app_name, (text, tuple(files)),
-                              lambda item, _wid=wid: native_call("fill", {"window": _wid, "text": text, "files": files}, 40),
+            what = "、".join(Path(f).name for f in files_left) or "这段话"
+            item = queue.hold(session, wid, None, what, app_name, app_name, (text, tuple(files_left)),
+                              lambda item, _wid=wid: native_call("fill", {"window": _wid, "text": text, "files": files_left}, 40),
                               native_call, teller)
             return _result(True, _queued_message(reason, app_name, what, item))
     if res.get("refused"):
