@@ -141,12 +141,23 @@ def operate_window(args, native_call, hint="", ctx=None):
     fell_short = False
     needs = None
     remaining = None
+    borrowed = False
+    owner_text = (ctx or {}).get("ownerText")
     for index, step in enumerate(steps):
         if time.monotonic() - began > BATCH_SECONDS:
             done.append("这一批做太久了，剩下的没有做。")
             fell_short = True
             break
         res = native_call("step", {"window": wid, "step": step, "confirmed": confirmed}, 25)
+        if isinstance(res, dict) and res.get("needsFront") and not borrowed:
+            # The one exception to never taking the front: the app the owner named in their own words.
+            why = str(res.get("why") or "")
+            if why in ("not_front", "covered") and bundle != hana_chat.WECHAT and hana_fills.named_app(owner_text, res.get("app")):
+                lent = native_call("borrowFront", {"window": wid, "bundle": str(res.get("bundle") or bundle),
+                                                    "still": hana_fills.BORROW_STILL_SECONDS}, 40)
+                if isinstance(lent, dict) and lent.get("ok"):
+                    borrowed = True
+                    res = native_call("step", {"window": wid, "step": step, "confirmed": confirmed}, 25)
         if not isinstance(res, dict):
             done.append("Tako 没回应（它可能没在运行）。")
             fell_short = True
@@ -155,12 +166,23 @@ def operate_window(args, native_call, hint="", ctx=None):
             needs = str(res.get("needs"))[:400]
             remaining = steps[index:]
             break
+        if res.get("needsFront"):
+            said = str(res.get("error") or "这一步要前台").rstrip("。")
+            if bundle == hana_chat.WECHAT:
+                note = "微信这一步要用真鼠标：微信要在最前面、手停一下。请主人用鼠标点一下微信窗口再说一次（不用切走 Tako 面板）；放文字用 fill_input，读消息用 read_wechat。勿用脚本、剪贴板或快捷键代填。"
+            else:
+                note = "这个窗口要它在最前面、手停下才能做；先换条路，换不了就把其余做完，最后说清差这一步。不要再让主人去切窗口。"
+            done.append(said + "。" + note)
+            fell_short = True
+            break
         if not res.get("ok"):
             done.append(str(res.get("error") or "这一步没做成") + ("（这是底线，不要换办法绕过）" if res.get("refused") else ""))
             fell_short = True
             break
         done.append(str(res.get("did") or "完成"))
     native_call("endSteps", {}, 5)
+    if borrowed:
+        native_call("giveFrontBack", {"why": "done"}, 5)
     # A click or double click in a browser can open the system's file chooser, which
     # nothing behind the owner's back can work: close it with its own Cancel, nothing chosen.
     if bundle in hana_fills.webfill.BROWSERS and any(str(s.get("action")) in ("click", "double_click") for s in steps):
@@ -337,7 +359,12 @@ def open_chat(args, native_call, hint="", ctx=None):
     if not isinstance(res, dict):
         return _result(False, "Tako 没回应（它可能没在运行）。")
     if res.get("needsFront"):
-        return _result(False, "微信现在不在前台（或手没停），没能点开「%s」，也没有把窗口切过来。主人回到微信再试，或用 fill_input 的 chat。" % name, needsFront=True)
+        why = str(res.get("why") or "")
+        if why == "hand_moving":
+            return _result(False, "微信在前台，但手还在动（刚切过来或正在打字），停一下再说一次就能打开「%s」。" % name, needsFront=True)
+        if why == "covered":
+            return _result(False, "微信自己的另一个窗口盖着它，没能点开「%s」。" % name, needsFront=True)
+        return _result(False, "微信现在不在前台，没能点开「%s」，也没有把窗口切过来。请主人用鼠标点一下微信窗口再说一次。" % name, needsFront=True)
     if res.get("ok"):
         return _result(True, "微信现在开着「%s」。" % name)
     return _result(False, str(res.get("error") or "没能打开「%s」。" % name))

@@ -393,7 +393,8 @@ class ChatFollow:
         title = str(titles[0]).strip() if titles else ""
         if not normalized(title):
             return None
-        return {"kind": "wechat", "id": "title:visible:" + secrets.token_hex(8), "name": title,
+        # One chat is one place: the same visible title is the same conversation, whichever click read it
+        return {"kind": "wechat", "id": "title:visible:" + normalized(title), "name": title,
                 "visible": True, "unreadable": True}
 
     @staticmethod

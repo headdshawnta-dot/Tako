@@ -490,6 +490,39 @@ class OperateWindowTest(unittest.TestCase):
         hana_tools.run_tool("operate_window", {"steps": [{"action": "click", "ref": 0}], "confirmed": True}, fake)
         self.assertEqual(fake.arg("step", "confirmed"), True)
 
+    def test_borrows_the_app_the_owner_named_and_retries_the_step(self):
+        calls = {"n": 0}
+
+        def step(cmd):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"ok": False, "needsFront": True, "why": "not_front", "app": "Safari",
+                        "bundle": "com.apple.Safari", "id": 42, "error": "这一步后台做不了：要真键鼠，Safari 不在前台"}
+            return {"ok": True, "did": "点了 发送"}
+
+        fake = FakeNative({"resolve": self.RESOLVE, "step": step, "borrowFront": {"ok": True},
+                           "giveFrontBack": {"ok": True}, "endSteps": {"ok": True},
+                           "look": {"ok": True, "title": "Example", "elements": "", "image": ""}})
+        res = hana_tools.run_tool("operate_window", {"steps": [{"action": "click", "ref": 0}]}, fake,
+                                  ctx={"ownerText": "在 Safari 里点一下发送"})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls["n"], 2)
+        self.assertIn("borrowFront", fake.commands())
+        self.assertIn("giveFrontBack", fake.commands())
+        self.assertEqual(fake.arg("borrowFront", "bundle"), "com.apple.Safari")
+
+    def test_wechat_needing_the_front_says_what_to_do_and_never_borrows(self):
+        fake = FakeNative({"resolve": {"ok": True, "id": 7, "app": "微信", "bundle": "com.tencent.xinWeChat", "title": "微信"},
+                           "step": {"ok": False, "needsFront": True, "why": "not_front", "app": "微信",
+                                    "bundle": "com.tencent.xinWeChat", "error": "这一步后台做不了：要真键鼠，微信 不在前台"},
+                           "endSteps": {"ok": True}, "look": {"ok": True, "title": "微信"}})
+        res = hana_tools.run_tool("operate_window", {"steps": [{"action": "click", "ref": 0}]}, fake,
+                                  ctx={"ownerText": "在微信里点发现"})
+        self.assertFalse(res["ok"])
+        self.assertIn("最前面", res["text"])
+        self.assertIn("fill_input", res["text"])
+        self.assertNotIn("borrowFront", fake.commands())
+
 
 class RunInAppTest(unittest.TestCase):
     def test_script_runs_in_the_named_application(self):

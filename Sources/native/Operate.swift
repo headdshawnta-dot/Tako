@@ -819,8 +819,9 @@ extension Controller {
                 }
                 tapMark(screen, in: win)
             }
-            if action == "click", pressBehindTheOwner(element?.ax, at: screen, in: win) {
+            if action == "click", !win.isWeChat, pressBehindTheOwner(element?.ax, at: screen, in: win) {
                 // pressed without moving the pointer at all
+                // (not in WeChat: its buttons ignore AXPress yet say it worked, so there only a real click counts)
             } else if action == "right_click", let found = element?.ax ?? self.element(at: screen, in: win),
                       AXUIElementPerformAction(found, kAXShowMenuAction as CFString) == .success {
                 // the same menu, also without the pointer

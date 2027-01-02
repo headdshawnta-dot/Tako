@@ -237,7 +237,13 @@ class HanaServerTest(unittest.TestCase):
         self.assertEqual(place["kind"], "chat_unknown")
         self.assertEqual(place["chat"], "")
 
-        # then the read names another chat: a conversation of its own
+        # the same chat, clicked again: the same conversation, not a new one
+        reply = post("/current", {"titles": ["张三"], "settled": True, "windowID": "7", "seq": self.seq()})
+        self.assertEqual(reply.get("chat"), "张三")
+        self.assertEqual(get("/state")["place"]["key"], first_key)
+
+        # then a click and a read that names another chat: a conversation of its own
+        post("/current", {"looking": True, "bundle": WECHAT, "selection": True, "seq": self.seq()})
         reply = post("/current", {"titles": ["李四"], "settled": True, "windowID": "7", "seq": self.seq()})
         self.assertEqual(reply.get("chat"), "李四")
         second_key = get("/state")["place"]["key"]
