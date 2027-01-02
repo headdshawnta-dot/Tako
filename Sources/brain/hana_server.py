@@ -965,9 +965,19 @@ PANEL_HTML = r"""<!doctype html>
     };
     for (const m of S.history) add(m.role === 'user' ? 'user' : 'assistant', m.text, false);
     if (turn) {
-      if (turn.userText && turn.userText.indexOf('（Tako 系统') !== 0) add('user', turn.userText, busy);
-      if (turn.reply) add('assistant', turn.reply, busy);
-      else if (busy) add('assistant', '…', true);
+      // the finished turn is already in the history just loaded: show it once, from the history
+      const mine = (turn.userText || '').trim();
+      const lastUser = [...S.history].reverse().find((m) => m.role === 'user') || null;
+      const tail = S.history.length ? S.history[S.history.length - 1] : null;
+      const lastText = lastUser ? lastUser.text.trim() : '';
+      const done = turn.state === 'done' || turn.state === 'failed';
+      const seen = done && !!mine && !!lastText && tail && tail.role === 'assistant'
+        && (lastText === mine || lastText.endsWith(mine) || mine.endsWith(lastText));
+      if (!seen) {
+        if (turn.userText && turn.userText.indexOf('（Tako 系统') !== 0) add('user', turn.userText, busy);
+        if (turn.reply) add('assistant', turn.reply, busy);
+        else if (busy) add('assistant', '…', true);
+      }
       if (turn.state === 'failed' && turn.error) add('note', '没送到：' + turn.error);
       if (turn.state === 'done' && turn.aborted) add('note', '停下了');
       if (busy && turn.tool) add('note', '在用 ' + turn.tool);

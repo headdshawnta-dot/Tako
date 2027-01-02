@@ -550,6 +550,9 @@ class HanaServerTest(unittest.TestCase):
             time.sleep(0.1)
         return None
 
+    def test_panel_page_shows_a_finished_turn_only_once(self):
+        self.assertIn("the finished turn is already in the history just loaded", hana_server.PANEL_HTML)
+
     def test_tako_leading_line_tells_the_model_about_automation_and_notify(self):
         r = self.say("十分钟后叫我", )
         self.assertTrue(r.get("ok"))
