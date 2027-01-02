@@ -708,6 +708,64 @@ class HanaServerTest(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_native_result_clears_the_inflight_file(self):
+        rid = "nrace%d" % os.getpid()
+        inflight = hana_server.INFLIGHT_DIR / (rid + ".json")
+        inflight.write_text("{}", "utf-8")
+        result = hana_server.RESULT_DIR / (rid + ".json")
+        try:
+            post("/native/result", {"id": rid, "result": {"ok": True}})
+            self.assertFalse(inflight.exists())   # answered: no longer in flight
+            self.assertTrue(result.exists())
+            self.assertTrue(json.loads(result.read_text("utf-8")).get("result", {}).get("ok"))
+        finally:
+            for path in (inflight, result):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    def test_a_command_taken_and_answered_through_the_bridge_leaves_no_inflight(self):
+        NATIVE_HANDLERS["windows"] = lambda cmd: {"ok": True, "windows": []}
+        before = set(p.name for p in hana_server.INFLIGHT_DIR.iterdir())
+        res = post("/tool", {"name": "list_windows", "args": {}})
+        self.assertTrue(res.get("ok"), res)
+        taken = [c for c in NATIVE_LOG if c.get("command") == "windows"]
+        self.assertTrue(taken)
+        self.assertFalse((hana_server.INFLIGHT_DIR / (taken[-1]["id"] + ".json")).exists())
+        self.assertEqual(set(p.name for p in hana_server.INFLIGHT_DIR.iterdir()) - before, set())
+
+    def test_startup_sweep_clears_old_bridge_files_and_keeps_newer_ones(self):
+        old = time.time() - 3600
+        planted, kept = [], []
+        for folder in (hana_server.REQ_DIR, hana_server.INFLIGHT_DIR, hana_server.RESULT_DIR):
+            path = folder / ("sweep-old-%s.json" % folder.name)
+            path.write_text("{}", "utf-8")
+            os.utime(path, (old, old))
+            planted.append(path)
+        fresh = hana_server.RESULT_DIR / "sweep-fresh.json"
+        fresh.write_text("{}", "utf-8")
+        os.utime(fresh, (time.time() + 60, time.time() + 60))
+        kept.append(fresh)
+        panel = hana_server.PANEL_DIR / "sweep-old-panel.json"   # not a bridge queue folder: untouched
+        panel.write_text("{}", "utf-8")
+        os.utime(panel, (old, old))
+        kept.append(panel)
+        try:
+            removed = hana_server._sweep_bridge()
+            for path in planted:
+                self.assertFalse(path.exists(), path)
+            self.assertGreaterEqual(removed, 3)
+            self.assertTrue(fresh.exists())   # came after the start: a live wait may still get it
+            self.assertTrue(panel.exists())
+            self.assertEqual(hana_server._sweep_bridge(), 0)   # idempotent
+        finally:
+            for path in planted + kept:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
 
     # ---- batch 4: leading hint, arrivals, reminders, listen --------------------
 

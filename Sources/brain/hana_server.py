@@ -79,6 +79,32 @@ APP_API_FILE = Path(os.environ.get("HANA_HOME") or (Path.home() / ".hanako-cn"))
 for d in (REQ_DIR, INFLIGHT_DIR, RESULT_DIR, PANEL_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
+_STARTED = time.time()
+
+
+def _sweep_bridge(before: float | None = None) -> int:
+    """Startup sweep: requests and inflight commands left by an earlier run are nobody's now, and results nobody waited
+    for are stale. Only files already there before this start (mtime <= _STARTED) go; anything newer stays. Idempotent,
+    and only these three bridge folders are touched — state, sessions, panel, token stay."""
+    cut = _STARTED if before is None else before
+    removed = 0
+    for folder in (REQ_DIR, INFLIGHT_DIR, RESULT_DIR):
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                if path.is_file() and path.stat().st_mtime <= cut:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+_SWEPT_AT_START = _sweep_bridge()
+
 _LOCK = threading.RLock()
 _STATE = {"stuck": None, "watching": False, "updated": None}
 if STATE_FILE.exists():
@@ -1300,8 +1326,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/native/result":
             rid = body.get("id")
+            rid = str(rid) if isinstance(rid, (str, int)) and not isinstance(rid, bool) else ""
+            rid = rid if re.fullmatch(r"[A-Za-z0-9_.-]+", rid) else ""
             if rid:
-                _atomic_write(RESULT_DIR / f"{rid}.json", body)
+                # The command is answered: it is no longer in flight (a restart may have left old ones). Then the result
+                # is written for whoever is waiting for it.
+                try:
+                    (INFLIGHT_DIR / (rid + ".json")).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                _atomic_write(RESULT_DIR / (rid + ".json"), body)
             self._json({"ok": True})
             return
         if path == "/native/current":

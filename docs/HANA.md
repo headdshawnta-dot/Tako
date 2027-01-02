@@ -23,7 +23,8 @@ HanaAgent 自身不改：会话记录、长期记忆、`automation`、`notify` �
   `/native/next`（20 秒长轮询）、`POST /native/result` `/native/current` `/stuck` `/watching` `/desktop` `/ask`
   `/panel-say` `/stop` `/tool` `/ladder/sources`；所有路由校验 `hana-bridge/token`（`?t=` 或 `X-Tako-Token`）。
   还负责 `_native_call`（往 `requests/` 放请求、等 `results/`）、`_place()`（当前地点）、`_say`（一轮）、
-  `_collect_context`（窗口上下文）、`_snapshot`。
+  `_collect_context`（窗口上下文）、`_snapshot`。启动时清一次桥目录里上次留下的旧文件（`requests/` `inflight/`
+  `results/`，只清启动前就有的）；`/native/result` 收到结果后先删对应的 `inflight/` 文件再写结果。
 - `hanako_link.py`：调 HanaAgent 本地服务（`~/.hanako-cn/server-info.json` 的 port/token）。HTTP：
   列会话、`POST /api/sessions/new` 建会话、读消息；WebSocket `/ws?token=`：发 `prompt`、认
   `session_user_message` 的 `clientMessageId`→`streamId`、收 `text_delta` 到 `stream_turn_end`，
