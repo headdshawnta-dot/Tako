@@ -12,6 +12,19 @@ STAMP="$OLD_STAMP-relative"
 
 [ -f "$STAMP" ] && exit 0
 
+# A worktree never carries .build/ (it is not tracked). When the main checkout already holds this
+# same Python (same stamp), take that copy instead of fetching and installing it again.
+COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [ -n "$COMMON" ]; then
+  MAIN="$(cd "$(dirname "$COMMON")" 2>/dev/null && pwd || true)"
+  if [ -n "$MAIN" ] && [ "$MAIN" != "$ROOT" ] && [ -f "$MAIN/.build/python/.tako-$SHA256-small-relative" ]; then
+    mkdir -p "$ROOT/.build"
+    rm -rf "$OUT"
+    cp -Rc "$MAIN/.build/python" "$OUT" 2>/dev/null || cp -R "$MAIN/.build/python" "$OUT"
+    exit 0
+  fi
+fi
+
 # Python stores its source path in every code object. Compile from inside the runtime
 # so the archives carry relative names. The new stamp also retires the old signing cache.
 compile_library() {
